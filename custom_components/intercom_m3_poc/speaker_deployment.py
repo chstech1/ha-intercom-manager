@@ -482,35 +482,79 @@ async def read_private_preferences(target, credentials):
         raise PreflightError("INVALID_PRIVATE_PREFERENCES") from None
 
 
-async def cleanup_permanent_stage(target, credentials, operation_id):
+async def cleanup_permanent_stage(target, credentials, operation_id, *, boot_recovery=False, boot_binding=None):
     if not re.fullmatch(r"[0-9a-f]{32}", operation_id):
         raise PreflightError("INVALID_DEPLOYMENT_ACTION")
-    command = "expected=" + operation_id + "\n" + r"""set -eu
+    bindings = {"configuration_sha256", "application_sha256", "init_sha256", "bootstrap_sha256"}
+    if boot_binding is not None and (not boot_recovery or set(boot_binding) != bindings
+            or any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value)
+                   for value in boot_binding.values())):
+        raise PreflightError("INVALID_BOOT_BINDING")
+    binding = "".join(f"binding_{name}={boot_binding[name]}\n" for name in sorted(bindings)) if boot_binding else ""
+    command = f"expected={operation_id}\nboot_recovery={int(boot_recovery)}\n" + binding + r"""set -eu
 stage=/tmp/intercom-permanent-alpha
+[ ! -e /data/intercom-m56-install/pending ] && [ ! -L /data/intercom-m56-install/pending ] || exit 1
+if [ -e "$stage" ] || [ -L "$stage" ]; then
+ [ -d "$stage" ] && [ ! -L "$stage" ] || exit 1
+ [ -f "$stage/operation.id" ] && [ ! -L "$stage/operation.id" ] || exit 1
+ actual=$(cat "$stage/operation.id")
+ case "$actual" in ''|*[!0-9a-f]*) exit 1;; esac
+ [ "${#actual}" = 32 ]
+ if [ "$actual" != "$expected" ] || [ -n "${binding_configuration_sha256:-}" ]; then
+  [ "$boot_recovery" = 1 ] && [ -n "${binding_configuration_sha256:-}" ] || exit 1
+  [ -f "$stage/operation.json" ] && [ ! -L "$stage/operation.json" ] || exit 1
+  jq -e --arg op "$actual" --arg cfg "$binding_configuration_sha256" \
+   --arg app "$binding_application_sha256" --arg init "$binding_init_sha256" \
+   --arg bootstrap "$binding_bootstrap_sha256" '
+    .action=="activate_boot" and .operation_id==$op and .configuration_sha256==$cfg and
+    .target_build.application_sha256==$app and .target_build.init_sha256==$init and
+    .target_build.bootstrap_sha256==$bootstrap' "$stage/operation.json" >/dev/null
+ fi
+fi
+if [ "$boot_recovery" = 1 ]; then
+ lock=/data/intercom-m56-install/lock
+ umask 077
+ if ! mkdir "$lock" 2>/dev/null; then
+  [ -d "$lock" ] && [ ! -L "$lock" ] || exit 1
+  [ -f "$lock/owner" ] && [ ! -L "$lock/owner" ] || exit 1
+  read -r owner_pid owner_start owner_boot extra < "$lock/owner"
+  [ -z "$extra" ]
+  case "$owner_pid:$owner_start" in *[!0-9:]*|:*|*:|0:*|*:0) exit 1;; esac
+  case "$owner_boot" in ''|*[!0-9a-f-]*) exit 1;; esac
+  if [ "$owner_boot" = "$(cat /proc/sys/kernel/random/boot_id)" ] && [ -d "/proc/$owner_pid" ]; then
+   [ -r "/proc/$owner_pid/stat" ]
+   [ "$(awk '{print $22}' "/proc/$owner_pid/stat")" != "$owner_start" ]
+  fi
+  [ ! -e "$lock.stale-$expected" ] && [ ! -L "$lock.stale-$expected" ] || exit 1
+  [ ! -e /data/intercom-m56-install/pending ] && [ ! -L /data/intercom-m56-install/pending ] || exit 1
+  mv "$lock" "$lock.stale-$expected"
+  mkdir "$lock"
+ fi
+ trap 'rm -f "$lock/owner"; rmdir "$lock"' EXIT
+ trap 'exit 1' HUP INT TERM
+ printf '%s %s %s\n' "$$" "$(awk '{print $22}' "/proc/$$/stat")" "$(cat /proc/sys/kernel/random/boot_id)" > "$lock/owner"
+fi
 if [ ! -e "$stage" ] && [ ! -L "$stage" ]; then
  printf '{"schema":1,"operation_id":"%s","action":"cleanup","stage":"absent","status":"VERIFIED"}\n' "$expected"
  exit 0
 fi
-[ -d "$stage" ] && [ ! -L "$stage" ]
-[ "$(cat "$stage/operation.id")" = "$expected" ]
-[ ! -e /data/intercom-m56-install/pending ] && [ ! -L /data/intercom-m56-install/pending ]
 clock=/tmp/intercom-m56-boot.clock.json
 if [ -e "$clock" ] || [ -L "$clock" ]; then
- [ -f "$clock" ] && [ ! -L "$clock" ]
+ [ -f "$clock" ] && [ ! -L "$clock" ] || exit 1
  [ "$(sha256sum "$clock" | cut -c1-64)" = "$(sha256sum "$stage/boot-clock.json" | cut -c1-64)" ]
  rm "$clock"
 fi
 for name in ca.pem endpoint.pem endpoint.key intercom_m3_poc.json sound.json; do
- [ -f "$stage/enrollment/$name" ] && [ ! -L "$stage/enrollment/$name" ]
+ [ -f "$stage/enrollment/$name" ] && [ ! -L "$stage/enrollment/$name" ] || exit 1
  rm "$stage/enrollment/$name"
 done
 rmdir "$stage/enrollment"
 if [ -e "$stage/rollback-boot-clock.json" ] || [ -L "$stage/rollback-boot-clock.json" ]; then
- [ -f "$stage/rollback-boot-clock.json" ] && [ ! -L "$stage/rollback-boot-clock.json" ]
+ [ -f "$stage/rollback-boot-clock.json" ] && [ ! -L "$stage/rollback-boot-clock.json" ] || exit 1
  rm "$stage/rollback-boot-clock.json"
 fi
 for name in application S99ha-speaker bootstrap.sh transaction.sh S98intercom-recover attention.wav operation.json operation.id expected.sha256 runtime.expected approved-manifest.sha256 compatibility.json bundle.sha256 boot-clock.json; do
- [ -f "$stage/$name" ] && [ ! -L "$stage/$name" ]
+ [ -f "$stage/$name" ] && [ ! -L "$stage/$name" ] || exit 1
  rm "$stage/$name"
 done
 rmdir "$stage"

@@ -127,6 +127,18 @@ snapshot_current() {
     sync
     verify_snapshot "$1"
 }
+boot_volume_only() {
+    [ "$ACTION" = activate_boot ] || return 1
+    snapshot=$1
+    [ "$(printf '%s\n' "$2" | awk '$2 != "sound.json"')" = \
+      "$(awk '$2 != "sound.json"' "$snapshot/private.sha256")" ] || return 1
+    jq -en --slurpfile live "$STATE/private/sound.json" --slurpfile saved "$snapshot/private/sound.json" '
+        ($live | length == 1) and ($saved | length == 1) and
+        ($live[0] | type == "object") and ($saved[0] | type == "object") and
+        ($live[0].volume | type == "number" and . >= 0 and . <= 100 and . == floor) and
+        (($live[0] | del(.volume)) == ($saved[0] | del(.volume)))
+    ' >/dev/null 2>&1
+}
 check_current() {
     regular "$APP" && regular "$INIT" || die pair_missing
     mode_is "$APP" -rwxr-xr-x && mode_is "$INIT" -rwxr-xr-x || die pair_mode_mismatch
@@ -140,7 +152,9 @@ check_current() {
             # captures these exact bytes before replacing any pairing files.
             private_record >/dev/null
         else
-            private_record | cmp -s - "$STATE/snapshots/$ref/private.sha256" || die unmanaged_current_private
+            live_private=$(private_record) || die unmanaged_current_private
+            printf '%s\n' "$live_private" | cmp -s - "$STATE/snapshots/$ref/private.sha256" ||
+                boot_volume_only "$STATE/snapshots/$ref" "$live_private" || die unmanaged_current_private
         fi
     fi
 }

@@ -31,6 +31,10 @@ ALPHA_LIMITATIONS = ["PRIVATE_CLOCK_FLOOR_NOT_PROTECTED_ANTIROLLBACK"]
 FIXED_ACCESS_ERRORS = {"AUTHENTICATION_FAILED", "HOST_KEY_REJECTED", "IDENTITY_MISMATCH", "UNSUPPORTED_PLATFORM", "INVALID_ENROLLMENT"}
 REMOTE_PRIVATE = "/data/intercom-m56-install/private"
 MAX_PRIVATE_JSON = 32768
+LEGACY_BOOT_ENGINES = {
+    "12695864f090495cdceda2bbac0be4d9a27d5bad306e3dc82b191d54f0b7f6a1",
+    "dae6065731bdba88ed96d8bfe25efc86292ff67545e29a2af8f13e3ae32f4c80",
+}
 
 
 class DeploymentError(Exception):
@@ -485,6 +489,8 @@ class DeploymentManager:
             self.tasks.pop(device_id, None)
 
     async def _reconcile_material(self, device_id, operation, target, credentials, metadata):
+        if await self._reconcile_boot_activation(device_id, operation, target, credentials, metadata):
+            return
         origin = operation.get("reconciles_operation_id")
         if origin and metadata.prestate.application_mode == "stopped":
             directory = self.root / device_id / origin
@@ -535,6 +541,40 @@ class DeploymentManager:
                 await self.hass.async_add_executor_job(active_path.unlink)
         operation["mutation_started"] = False
         self.reservations.discard(target.host)
+
+    def _boot_activation_origin(self, device_id, operation):
+        if operation.get("action") != "reconcile" or not operation.get("mutation_started"):
+            return None
+        origin = operation.get("reconciles_operation_id")
+        original = (json.loads(_private_read(self.root / device_id / origin / "uncertain-operation.json"))
+                    if origin else operation)
+        if (original["operation_id"] == (origin or operation["operation_id"])
+                and original["action"] == "reconcile" and original["app_restart_required"] is True
+                and original.get("mutation_started") is True):
+            return original["operation_id"]
+        return None
+
+    async def _reconcile_boot_activation(self, device_id, operation, target, credentials, metadata):
+        origin = await self.hass.async_add_executor_job(self._boot_activation_origin, device_id, operation)
+        if origin is None:
+            return False
+        active = await self.hass.async_add_executor_job(self._active, device_id)
+        if (not active or metadata.transaction_pending or metadata.configuration_sha256 != active["configuration_sha256"]
+                or metadata.prestate.application_mode not in {"stopped", "system"}):
+            raise DeploymentError("RECONCILIATION_REQUIRED")
+        catalog = await self.hass.async_add_executor_job(self._retained_catalog, device_id, active["operation_id"])
+        if (metadata.prestate.application_sha256 != catalog["application_sha256"]
+                or metadata.prestate.init_sha256 != catalog["files"]["S99ha-speaker"]
+                or metadata.prestate.bootstrap_sha256 != catalog["files"]["bootstrap.sh"]):
+            raise DeploymentError("BOOT_BINDING_MISMATCH")
+        await cleanup_permanent_stage(target, credentials, origin, boot_recovery=True, boot_binding={
+            "configuration_sha256": active["configuration_sha256"],
+            "application_sha256": catalog["application_sha256"],
+            "init_sha256": catalog["files"]["S99ha-speaker"],
+            "bootstrap_sha256": catalog["files"]["bootstrap.sh"]})
+        operation["mutation_started"] = False
+        self.reservations.discard(target.host)
+        return True
 
     def _active(self, device_id):
         path = self.root / device_id / "active-install.json"
@@ -761,6 +801,17 @@ class DeploymentManager:
         self.approvals = approved
         return self.status()
 
+    def _boot_bundle_updates(self, retained_catalog):
+        """Stage the reviewed volume-aware engine for matching legacy installations."""
+        retained = retained_catalog["files"]
+        if retained["transaction.sh"] not in LEGACY_BOOT_ENGINES:
+            return {}
+        current, files = _catalog(self.bundle_root, self.compatibility_pin, self.manifest_pin)
+        if any(current["files"][name] != digest for name, digest in retained.items()
+               if name not in {"transaction.sh", "S98intercom-recover"}):
+            return {}
+        return {name: files[name] for name in ("transaction.sh", "S98intercom-recover", "bundle.sha256", "compatibility.json")}
+
     def _execution_packet(self, device_id, operation, metadata, ha_low_us, ha_high_us, source_operation=None):
         reactivating = source_operation is not None
         source_operation = source_operation or operation
@@ -790,6 +841,7 @@ class DeploymentManager:
         config_sha = _sha(_private_read(directory / "enrollment" / "intercom_m3_poc.json"))
         if datetime.now(timezone.utc) + timedelta(seconds=300) >= datetime.fromisoformat(record["credential_expires"]):
             raise DeploymentError("ENROLLMENT_EXPIRING")
+        boot_bundle = {}
         if reactivating:
             if (metadata.prestate.application_sha256 != target_build["application_sha256"]
                     or metadata.prestate.init_sha256 != target_build["init_sha256"]
@@ -798,6 +850,11 @@ class DeploymentManager:
                 raise DeploymentError("BOOT_BINDING_MISMATCH")
             record["operation_id"], record["action"] = operation["operation_id"], "activate_boot"
             record["expected"] = {**asdict(metadata.prestate), **{key: record["expected"][key] for key in ("serial", "mac", "model")}}
+            boot_bundle = self._boot_bundle_updates(catalog)
+            if boot_bundle:
+                record["compatibility_sha256"] = self.compatibility_pin
+                record["bundle_manifest_sha256"] = self.manifest_pin
+                boot_bundle["approved-manifest.sha256"] = (self.manifest_pin + "\n").encode()
         clock = {"schema": 1, "boot_id": metadata.prestate.boot_id, "nonce": uuid.uuid4().hex,
             "boottime_us": metadata.boottime_us, "ha_utc_low_us": ha_low_us, "ha_utc_high_us": ha_high_us,
             "generation": config["ha_clock_generation"], "floor_utc_us": config["ha_clock_floor_utc_us"],
@@ -819,7 +876,7 @@ class DeploymentManager:
             "pulse_start_ticks": metadata.prestate.pulse_start_ticks, "pulse_sha256": metadata.prestate.pulse_sha256,
             "persistent_write": "false" if adopting else "true", "boot_clock_ready": "false" if adopting else "true", "recovery_ready": "false" if adopting else "true",
             "ha_issued_epoch": record["ha_utc_epoch"], "device_uptime": metadata.uptime_seconds}
-        substitutions = {"operation.json": (json.dumps(record, sort_keys=True) + "\n").encode(),
+        substitutions = {**boot_bundle, "operation.json": (json.dumps(record, sort_keys=True) + "\n").encode(),
             "runtime.expected": "".join(f"{key}\t{value}\n" for key, value in runtime.items()).encode(),
             "boot-clock.json": (json.dumps(clock, sort_keys=True) + "\n").encode()}
         if not reactivating and not adopting and metadata.prestate.application_sha256 != STOCK_SHA256:
@@ -1029,6 +1086,18 @@ class DeploymentManager:
                         self.root / device_id / active["operation_id"] / "operation.json"))
                     if datetime.now(timezone.utc) >= datetime.fromisoformat(active_record["credential_expires"]):
                         raise DeploymentError("ENROLLMENT_EXPIRED")
+                if operation and operation["stage"] == "UNCERTAIN" and operation.get("mutation_started"):
+                    # Resolve the exact interrupted boot attempt before allocating a new stage ID.
+                    if await self._reconcile_boot_activation(device_id, operation, target, credentials, observed):
+                        operation.update(stage="READY", reason="READ_ONLY_PREFLIGHT_COMPLETE")
+                        async with self.lock:
+                            state = deepcopy(self.state)
+                            state["devices"][device_id]["operation"] = operation
+                            state["revision"] += 1
+                            await self._save(state)
+                        return
+                    if observed.prestate.application_mode == "stopped":
+                        raise DeploymentError("RECONCILIATION_REQUIRED")
                 if observed.prestate.application_mode == "stopped" and active is not None:
                     authority = active["approval_operation"]
                     if (authority.get("operation_id") != active["operation_id"]
@@ -1051,16 +1120,17 @@ class DeploymentManager:
                     high = time.time_ns() // 1000
                     if observed.established_6054 or observed.transaction_pending:
                         raise DeploymentError("DEVICE_CONNECTION_BUSY")
-                    operation = {"operation_id": uuid.uuid4().hex, "action": "reconcile", "stage": "RUNNING",
+                    boot_operation = {"operation_id": uuid.uuid4().hex, "action": "reconcile", "stage": "RUNNING",
                         "reason": "HA_BOOT_ACTIVATION", "prepared_at": None, "target_version": None,
                         "app_restart_required": True, "reboot_required": False, "review_required": False, "mutation_started": True}
+                    packet = await self.hass.async_add_executor_job(self._execution_packet, device_id, boot_operation,
+                        observed, low, high, authority)
                     async with self.lock:
                         state = deepcopy(self.state)
-                        state["devices"][device_id]["operation"] = operation
+                        state["devices"][device_id]["operation"] = boot_operation
                         state["revision"] += 1
                         await self._save(state)
-                    packet = await self.hass.async_add_executor_job(self._execution_packet, device_id, operation,
-                        observed, low, high, authority)
+                    operation = boot_operation
                     await stage_permanent_package(target, credentials, packet, _sha(packet), operation["operation_id"])
                     result = await permanent_action(target, credentials, operation["operation_id"], "activate_boot")
                     if result["status"] != "VERIFIED":
@@ -1119,7 +1189,7 @@ class DeploymentManager:
                     "review_required": False, "mutation_started": False}
             await self._failed(device_id, operation, str(error), "UNCERTAIN")
         finally:
-            if reserved and operation is not None and operation["stage"] != "UNCERTAIN":
+            if reserved and not (operation and operation["stage"] == "UNCERTAIN" and operation.get("mutation_started")):
                 self.reservations.discard(self.targets[device_id].host)
             self.tasks.pop(device_id, None)
 
