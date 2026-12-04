@@ -1,13 +1,13 @@
 {
   "schema": 1,
-  "version": "alpha-46009f0c-adoption-dev",
+  "version": "alpha-46009f0c-recovery-b7",
   "application_sha256": "46009f0cb4f697087d4bab66e0c7039e68f69a784c5717a105c21e92a77f35cd",
   "files": {
     "application": "46009f0cb4f697087d4bab66e0c7039e68f69a784c5717a105c21e92a77f35cd",
     "S99ha-speaker": "0ac20f37ccf2e9129def1f0cb4860456b85bf58e519f6435a8c8cc5cdc685015",
     "bootstrap.sh": "b4956adb0bc7b9d89157966f289594c58c898ba317b07ad8a0ae7cb131f4daea",
-    "transaction.sh": "dae6065731bdba88ed96d8bfe25efc86292ff67545e29a2af8f13e3ae32f4c80",
-    "S98intercom-recover": "3284aae2564eb9c534428b29666eee62bbecb07449f7fd850b74b2e5d96abe74",
+    "transaction.sh": "96cabe25cee52984cde98c89b6983c374446c5dae4abba4300c87d368ba67f42",
+    "S98intercom-recover": "5979132ba61b4597e6ceae10495e58e0f7e43d2758ed8e2831625daece349def",
     "attention.wav": "47320cbb9e7013967a4efdf3925fb5c1f28b5ccfeb69bf6a6f7d71b8cf922286"
   },
   "live_activation": false,

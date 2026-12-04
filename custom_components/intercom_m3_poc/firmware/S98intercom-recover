@@ -1,15 +1,45 @@
 #!/bin/sh
-# Runs before S99. Missing or failed recovery prevents managed voice startup.
+# Intercom Manager 0.5.0b7: recover abandoned locks without blocking networking.
+set -u
+umask 077
+STATE=/data/intercom-m56-install
+owner_uid=$(id -u)
+[ "$owner_uid" = 0 ] || exit 1
+
+recover_idle_lock() {
+    lock=$STATE/lock
+    [ -e "$lock" ] || [ -L "$lock" ] || return 0
+    # Pending software transactions belong to the retained recovery engine.
+    [ ! -e "$STATE/pending" ] && [ ! -L "$STATE/pending" ] || return 0
+    [ -d "$STATE" ] && [ ! -L "$STATE" ] && [ -d "$lock" ] && [ ! -L "$lock" ] || return 1
+    for dir in "$STATE" "$lock"; do
+        [ "$(LC_ALL=C ls -ldn "$dir" | awk '{print $3 ":" $1}')" = "$owner_uid:drwx------" ] || return 1
+    done
+    [ -f "$lock/owner" ] && [ ! -L "$lock/owner" ] || return 1
+    [ "$(LC_ALL=C ls -ldn "$lock/owner" | awk '{print $2 ":" $3 ":" $1}')" = "1:$owner_uid:-rw-------" ] || return 1
+    read -r pid started boot extra < "$lock/owner" || return 1
+    [ -z "$extra" ] || return 1
+    case "$pid:$started" in *[!0-9:]*|:*|*:|0:*|*:0) return 1;; esac
+    case "$boot" in ''|*[!0-9a-f-]*) return 1;; esac
+    if [ "$boot" = "$(cat /proc/sys/kernel/random/boot_id)" ] && [ -d "/proc/$pid" ]; then
+        [ -r "/proc/$pid/stat" ] || return 1
+        [ "$(awk '{print $22}' "/proc/$pid/stat")" != "$started" ] || return 0
+    fi
+    saved=$STATE/lock.stale-$boot-$pid-$started
+    [ ! -e "$saved" ] && [ ! -L "$saved" ] || return 1
+    mv "$lock" "$saved" || return 1
+    printf '%s\n' 'INTERCOM_ABANDONED_LOCK_RECOVERED'
+}
+
 case "${1:-}" in
     start)
-        if [ -f /data/intercom-m56-install/pending ]; then
-            /bin/sh /data/intercom-m56-install/engine.sh boot-reconcile || {
+        recover_idle_lock || printf '%s\n' 'INTERCOM_LOCK_REVIEW_REQUIRED: lock preserved; management networking continues' >&2
+        if [ -e "$STATE/pending" ] || [ -L "$STATE/pending" ]; then
+            /bin/sh "$STATE/engine.sh" boot-reconcile || {
+                # bootstrap.sh refuses pending transactions without the exact permit.
+                # Keep Wi-Fi/SSH booting so the owner can inspect and recover remotely.
                 touch /tmp/ha_disable_voice
-                printf '%s\n' 'INTERCOM_UNKNOWN_BOOT_STATE: startup held; explicit recovery required' >&2
-                # Stop this hook rather than running later init entries after an
-                # unknown pair. Serial rcS applicability must be proved on target.
-                kill -STOP $$
-                exit 78
+                printf '%s\n' 'INTERCOM_UNKNOWN_BOOT_STATE: voice held; management networking continues' >&2
             }
         fi
         ;;

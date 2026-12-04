@@ -1,5 +1,20 @@
 # Intercom Manager
 
+**0.5.0b7 recovery update:** preserves and recovers abandoned startup locks, reconciles interrupted boot attempts, and continues retrying when Wi-Fi or Home Assistant starts later. Existing speaker pairing and the native voice application are retained. Home Assistant must restart after updating the integration. Existing speakers also need the matching `S98intercom-recover` hook applied through the verified SSH maintenance path; a HACS download alone does not update that speaker file.
+
+## Recovering an offline room
+
+1. Open **Intercom Manager → Speakers**, select the speaker, choose **Check operation result**, and reload status. This verifies the installed firmware and pairing, refuses a live operation or pending software transaction, and reconciles only a matching abandoned boot attempt. Private identities are never replaced by recovery.
+2. The background worker also checks retained installations every 30 seconds. After Wi-Fi, the speaker or Home Assistant returns, allow a bounded connection attempt to finish and check **Overview** for **Available**. A stopped paired application receives fresh authorization from Home Assistant before starting.
+3. Verify with **Call → select the room → Diagnostics and connection test → TEST connection (silent uplink)**, then **HANG UP**. This tests real transport without opening the browser microphone; it does not prove audible speech.
+4. If the result remains **transport failed**, check power and Wi-Fi. A reachable IP is insufficient when SSH or the voice application is unresponsive. The updated speaker boot hook preserves abandoned locks at boot and keeps Wi-Fi/SSH booting if transaction recovery fails.
+5. If identity, pairing, an active lock or an interrupted firmware transaction cannot be verified, preserve it for review. Do not delete `.storage`, change keys, re-pair the speaker or force a pending transaction as an offline-room workaround.
+
+For an existing installation, back up the HA component and the old speaker boot hook before maintenance, apply the matching recovery release to both sides, restart Home Assistant, then verify a speaker restart and the silent test above. Keep the retained device journal/engine and native application unchanged. Roll back the boot hook from the maintenance backup if the new hook cannot be verified. The HA-side backup or prior HACS version provides the component rollback.
+
+Automatic recovery tests cover stale/live process owners, missing temporary stages, changed pairing refusal, delayed network retries and failed journal recovery without stopping management boot. Physical power removal and all Wi-Fi arrival orders still need supervised acceptance; software fixtures are not power-loss proof.
+
+
 **0.5.0b4 development prerelease:** adds SSH pairing adoption for the exact supported stopped speaker without the previous Home Assistant credentials or a user-supplied backup. It preserves the installed firmware and snapshots the actual protected pairing files before replacing them, even when they differ from an old journal snapshot. See [adoption scope and test results](ADOPTION-DEVELOPMENT.md). Live adoption and a bounded authenticated listen-only transport test succeeded; physical sound and reboot/power-loss acceptance remain pending. The 0.4.10 installation and firmware-update limitations documented below remain applicable to those actions.
 
 Version 0.5.0b6 adds compact dashboard call controls: green Call while idle, red Hangup during a call and a Mute/Unmute button. Add `/intercom_m3_poc/cards.js?v=0.5.0b6` as a JavaScript module resource and use `custom:intercom-room-card` with `device_id` and `compact: true`. Calls retain the existing authenticated media path and microphone cleanup.

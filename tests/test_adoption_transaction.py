@@ -11,7 +11,7 @@ TX = Path(__file__).resolve().parents[1] / 'custom_components/intercom_m3_poc/fi
 PRIVATE = ('ca.pem', 'endpoint.pem', 'endpoint.key', 'intercom_m3_poc.json', 'sound.json')
 sha = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
 
-def run(fail=False, crash=None, private_drift=False):
+def run(fail=False, crash=None, private_drift=False, boot_change=None):
     with tempfile.TemporaryDirectory(prefix='intercom-permanent-fixture.', dir='/tmp') as tmp:
         root = Path(tmp)
         state = root/'data/intercom-m56-install'
@@ -25,6 +25,8 @@ def run(fail=False, crash=None, private_drift=False):
         put(root/'.intercom-fixture', 'offline-paired-fixture-v1')
         for p in (app, init, helper): put(p, p.name+' supported bytes', 0o755 if p != helper else 0o700)
         for name in PRIVATE: put(state/'private'/name, 'old '+name)
+        if boot_change is not None:
+            put(state/'private/sound.json', '{"volume":30,"active_wake_words":[]}')
         put(state/'engine.sh', 'existing engine', 0o700)
         put(root/'fixture-service.sh', '#!/bin/sh\n'+('case \"$1\" in verify) exit 1;; esac\nexit 0\n' if fail else 'exit 0\n'), 0o700)
         pair = ''.join(f'{sha(p)}  {name}\n' for p,name in [(app,'application'),(init,'S99ha-speaker'),(helper,'bootstrap.sh')])
@@ -61,6 +63,23 @@ def run(fail=False, crash=None, private_drift=False):
             put(stage/'transaction.sh',source,0o700)
             manifest=''.join(f'{sha(stage/name)}  {name}\n' for name in ('application','S99ha-speaker','bootstrap.sh','transaction.sh','S98intercom-recover','attention.wav'))
             put(stage/'bundle.sha256',manifest); put(stage/'approved-manifest.sha256',sha(stage/'bundle.sha256')+'\n')
+        if boot_change is not None:
+            updates, allowed = boot_change
+            for name, content in updates.items():
+                put(state/'private'/name, content)
+            before = {path: path.read_bytes() for path in (state/'private').iterdir()}
+            env = os.environ | {'INTERCOM_FIXTURE_ROOT': tmp}
+            # Reaching the absent runtime proof shows the real boot transaction
+            # accepted the preferences while still enforcing startup admission.
+            result = subprocess.run(['/bin/sh', str(runner), 'activate_boot'],
+                                    env=env, capture_output=True, text=True)
+            expected = 'runtime_identity_missing' if allowed else 'unmanaged_current_private'
+            assert result.returncode != 0 and expected in result.stderr, result.stderr
+            preflight = subprocess.run(['/bin/sh', str(runner), 'preflight'],
+                                       env=env, capture_output=True, text=True)
+            assert preflight.returncode != 0 and 'unmanaged_current_private' in preflight.stderr
+            assert all(path.read_bytes() == content for path, content in before.items())
+            return
         if private_drift:
             for name in PRIVATE: put(state/'private'/name,'actual '+name)
             refused=subprocess.run(['/bin/sh',str(runner),'preflight'],env=os.environ|{'INTERCOM_FIXTURE_ROOT':tmp},capture_output=True,text=True)
@@ -97,3 +116,11 @@ run(fail=True,private_drift=True)
 for seam in ('journal_written','private_replaced','start_verified','previous_committed','current_committed'):
     run(crash=seam)
 print('PASS: adoption changes only private pairing; failed starts and process-interruption seams using the original recovery engine restore the old stopped state')
+
+run(boot_change=({'sound.json': '{"volume":70,"active_wake_words":[]}'}, True))
+for bad in ('101', '-1', '"70"', '30.5', 'null'):
+    run(boot_change=({'sound.json': '{"volume":' + bad + ',"active_wake_words":[]}'}, False))
+run(boot_change=({'sound.json': '{"volume":70,"active_wake_words":["enabled"]}'}, False))
+run(boot_change=({'sound.json': '{"volume":70,"active_wake_words":[]} {}'}, False))
+run(boot_change=({'sound.json': '{"volume":70,"active_wake_words":[]}', 'endpoint.key': 'wrong key'}, False))
+print('PASS: boot alone accepts valid volume drift; other settings, invalid values and key drift remain blocked')
