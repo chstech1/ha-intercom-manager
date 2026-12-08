@@ -1,0 +1,29 @@
+#!/bin/sh
+# Optional, independent lab sidecar. Does not replace S98/S99 or native firmware.
+set -eu
+umask 077
+SCRIPT=/data/intercom-diagnostics/collector.sh
+PID=/var/run/intercom-diagnostics.pid
+[ ! -L "$PID" ] || exit 1
+case "${1:-}" in
+ start)
+  if [ -f "$PID" ] && [ ! -L "$PID" ]; then
+   read -r pid ticks < "$PID"
+   case "$pid:$ticks" in *[!0-9:]*|:*|*:) exit 1;; esac
+   if [ -r "/proc/$pid/stat" ] && [ "$(awk '{print $22}' "/proc/$pid/stat")" = "$ticks" ]; then exit 0; fi
+  fi
+  [ -f "$SCRIPT" ] && [ ! -L "$SCRIPT" ] || exit 1
+  /bin/sh "$SCRIPT" run </dev/null >/dev/null 2>&1 &
+  pid=$!
+  printf '%s %s\n' "$pid" "$(awk '{print $22}' /proc/$pid/stat)" > "$PID"
+  ;;
+ stop)
+  if [ -f "$PID" ] && [ ! -L "$PID" ]; then
+   read -r pid ticks < "$PID"
+   case "$pid:$ticks" in *[!0-9:]*|:*|*:) exit 1;; esac
+   if [ -r "/proc/$pid/stat" ] && [ "$(awk '{print $22}' "/proc/$pid/stat")" = "$ticks" ]; then kill "$pid"; fi
+   rm -f "$PID"
+  fi
+  ;;
+ *) exit 1;;
+esac

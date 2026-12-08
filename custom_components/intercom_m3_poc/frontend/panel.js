@@ -23,6 +23,19 @@ function sendCallDiagnostic(connection, message, priority = false) {
   } catch { release(); }
 }
 
+// Attempt metadata also covers failures before microphone permission or call admission.
+// Shared coalescing bounds a nonresponsive HA connection; no URL, UA or exception text is sent.
+function reportAttempt(panel, code, silent) {
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(panel.selectedDeviceId || "") ||
+      !/^[A-Za-z0-9_-]{22}\.[0-9]{1,10}$/.test(panel.attemptTrace || "")) return;
+  const elapsed = Math.min(3600000, Math.max(0, Math.round(performance.now() - panel.attemptTraceStart)));
+  const message = {type:"intercom_native/browser_attempt", room_id:panel.selectedDeviceId,
+    attempt_id:panel.attemptTrace, code, elapsed_ms:elapsed, frontend_build:"0.5.0b8-tracking",
+    secure_context: Boolean(isSecureContext && location.protocol === "https:"),
+    visible:document.visibilityState === "visible", synthetic_silence:Boolean(silent)};
+  sendCallDiagnostic(panel._hass?.connection, message, true);
+}
+
 function b64url(value, bytes) {
   if (typeof value !== "string" || value.length !== Math.ceil(bytes * 4 / 3) || !/^[A-Za-z0-9_-]+$/.test(value)) throw new Error("INVALID_IDENTITY");
   const raw = atob(value.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((value.length + 3) % 4));
@@ -161,11 +174,15 @@ class IntercomM3PocPanel extends HTMLElement {
   assertAttempt(attempt) { if (attempt !== this.attempt || !this.inflight) throw new Error("CALL_ABORTED"); }
   async call(silent=false, announcement=null) {
     if (this.callId || this.inflight || this.cleaning || this.permissionPending) return;
-    if (!isSecureContext || location.protocol !== "https:") return this.fail("Secure HTTPS ingress is required for audio testing.");
-    if (document.visibilityState !== "visible") return this.fail("Bring this panel to the foreground before calling.");
-    if (!this._hass?.connection || !this._hass?.auth?.data?.access_token) return this.fail("Home Assistant authenticated frontend access is unavailable.");
-    if (!globalThis.AudioContext || !globalThis.AudioWorkletNode || (!silent&&!navigator.mediaDevices?.getUserMedia)) return this.fail("This browser cannot provide the required audio path.");
-    const device=announcement?{available:null,busy:null}:this.rooms.find(value=>value.deviceId===this.selectedDeviceId);if(!device)return this.fail("Select an enrolled room.");if(device.available===false||device.busy===true)return this.fail("Room is offline or busy.");
+    this.attemptTraceStart = performance.now();
+    this.attemptTrace = `${this.browserId}.${this.attemptTraceSequence = (this.attemptTraceSequence || 0) + 1}`;
+    reportAttempt(this, "ATTEMPT", silent);
+    const reject = (code, message) => { reportAttempt(this, code, silent); return this.fail(message); };
+    if (!isSecureContext || location.protocol !== "https:") return reject("SECURE_HTTPS_REQUIRED", "Secure HTTPS ingress is required for audio testing.");
+    if (document.visibilityState !== "visible") return reject("PAGE_HIDDEN", "Bring this panel to the foreground before calling.");
+    if (!this._hass?.connection || !this._hass?.auth?.data?.access_token) return reject("AUTH_UNAVAILABLE", "Home Assistant authenticated frontend access is unavailable.");
+    if (!globalThis.AudioContext || !globalThis.AudioWorkletNode || (!silent&&!navigator.mediaDevices?.getUserMedia)) return reject("AUDIO_UNSUPPORTED", "This browser cannot provide the required audio path.");
+    const device=announcement?{available:null,busy:null}:this.rooms.find(value=>value.deviceId===this.selectedDeviceId);if(!device)return reject("NO_ROOM", "Select an enrolled room.");if(device.available===false||device.busy===true)return reject("ROOM_UNAVAILABLE", "Room is offline or busy.");
     if(announcement)this.callMode="speaker_only";
     const attempt = ++this.attempt; this.retryOffered=false; this.inflight = true; this.roomRequest=Symbol();this.softMuted=false; this.captureEpoch=null; this.metrics=this.emptyMetrics();this.metrics.callerInput=silent?"synthetic_silence":"microphone";this.metrics.admissionAvailable=device.available;this.metrics.admissionBusy=device.busy; this.resumeMessage="";this.mediaStarted=0; this.outputDevices=[]; this.lastCapture=0; this.lastPlayed=0; this.lastOutputProgress=0; this.mediaWasActive=false; this.lastActiveMode=null; this.fullModeStarted=0; this.status = silent?"Starting connection test with synthetic silence — microphone not tested":"Requesting microphone permission…"; this.render();
     this.controlLost = () => this.cleanup("Home Assistant control connection lost.", false);
@@ -174,10 +191,12 @@ class IntercomM3PocPanel extends HTMLElement {
       this.ctx = new AudioContext({ latencyHint: "interactive" });
       await bounded(this.ctx.resume(), 3000, "AUDIO_CONTEXT_TIMEOUT"); this.assertAttempt(attempt);
       if(!silent){
+        reportAttempt(this, "MICROPHONE_REQUESTED", silent);
         const rawPermission = navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: false });
         this.permissionPromise = rawPermission; this.permissionPending=true; rawPermission.then(stream => { if(attempt!==this.attempt||!this.inflight)stream.getTracks().forEach(track=>track.stop()); },()=>{}).finally(()=>{this.permissionPending=false;if(!this.inflight)this.render();});
         const stream = await bounded(rawPermission, 15000, "MICROPHONE_TIMEOUT");
         if (attempt !== this.attempt || !this.inflight) throw new Error("CALL_ABORTED");
+        reportAttempt(this, "MICROPHONE_GRANTED", silent);
         this.permissionPromise=null; this.permissionPending=false; this.stream = stream; this.stream.getTracks().forEach(track => track.addEventListener("ended", () => this.cleanup("Microphone stopped.", true), { once: true }));
       }
       if (document.visibilityState !== "visible") throw new Error("PAGE_HIDDEN");
@@ -190,11 +209,12 @@ class IntercomM3PocPanel extends HTMLElement {
       else {this.source = this.ctx.createMediaStreamSource(this.stream);this.source.connect(this.node);}
       this.node.connect(this.ctx.destination); const callNode=this.node;
       callNode.port.onmessage = event => { if(attempt===this.attempt && this.inflight && this.node===callNode) this.onWorklet(event.data); };
-      const request=announcement?{...announcement,type:"intercom_native/start_announcement",source:{kind:"live",browser_instance_id:this.browserId}}:{type:"intercom_native/start",device_id:device.deviceId,browser_instance_id:this.browserId,mode:this.callMode};
+      const request=announcement?{...announcement,type:"intercom_native/start_announcement",source:{kind:"live",browser_instance_id:this.browserId}}:{type:"intercom_native/start",device_id:device.deviceId,browser_instance_id:this.browserId,mode:this.callMode,attempt_id:this.attemptTrace};
       const rawStart=this._hass.connection.sendMessagePromise(request); this.pendingStart=rawStart; rawStart.then(started=>{if(started.call_id&&(attempt!==this.attempt||!this.inflight))this._hass?.connection?.sendMessagePromise({type:"intercom_native/stop",call_id:started.call_id,owner_generation:started.owner_generation}).catch(()=>{});},()=>{}).finally(()=>{if(this.pendingStart===rawStart)this.pendingStart=null;});
       const started = await bounded(rawStart, 5000, "CONTROL_TIMEOUT"); this.assertAttempt(attempt); this.pendingStart=null;
       if(announcement)this.dispatchEvent(new CustomEvent("announcement-result",{detail:started}));
       if(!started.call_id)throw new Error("NO_ACCEPTED_DESTINATIONS");
+      reportAttempt(this, "ADMITTED", silent);
       this.callId = started.call_id; this.ownerGeneration = started.owner_generation; this.modeGeneration = started.mode_generation ?? 0;
       this.lastDiagnostic=performance.now();
       const context=["running","suspended","interrupted","closed"].includes(this.ctx?.state)?this.ctx.state:"unknown";
@@ -203,6 +223,13 @@ class IntercomM3PocPanel extends HTMLElement {
       await bounded(this.subscribe(attempt), 5000, "SUBSCRIBE_TIMEOUT"); this.assertAttempt(attempt);
       await bounded(this.openMedia(attempt), 10000, "MEDIA_SETUP_TIMEOUT"); this.assertAttempt(attempt); await this.inspectOutputs();
     } catch (error) {
+      const codes = new Set(["AUDIO_CONTEXT_TIMEOUT","MICROPHONE_TIMEOUT","WORKLET_LOAD_TIMEOUT",
+        "CAPTURE_RATE_UNSUPPORTED","SILENT_INPUT_UNSUPPORTED","CONTROL_TIMEOUT","MEDIA_SETUP_TIMEOUT",
+        "SUBSCRIBE_TIMEOUT","NO_ACCEPTED_DESTINATIONS","CALL_ABORTED","PAGE_HIDDEN"]);
+      const code = error?.name === "NotAllowedError" ? "MICROPHONE_DENIED" :
+        ["NotFoundError","NotReadableError"].includes(error?.name) ? "MICROPHONE_UNAVAILABLE" :
+        codes.has(error?.message) ? error.message : "ERROR";
+      reportAttempt(this, code, silent);
       const failures={MICROPHONE_TIMEOUT:"Microphone did not start. Check permission and try again.",ENDPOINT_UNAVAILABLE:"Room is offline or busy.",CONTROL_TIMEOUT:"Home Assistant did not respond.",MEDIA_SETUP_TIMEOUT:"Media connection did not start.",SUBSCRIBE_TIMEOUT:"Call status did not start."};
       const denied = error?.name === "NotAllowedError" ? "Microphone permission was denied. Allow it in iPhone/Home Assistant settings, then use CALL again." : failures[error?.message]||`Call unavailable: ${error?.message || "UNKNOWN_ERROR"}`;
       await this.cleanup(denied, true);

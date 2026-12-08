@@ -251,6 +251,7 @@ class Manager:
         self.listener_failures = 0
         self.runtime_cleanup_failures = 0
         self.cleanup_task = None
+        self.tracking = None
 
     async def load(self, device_id):
         from .endpoint import EndpointConfig
@@ -327,6 +328,12 @@ class Manager:
         await async_setup_assist(self.hass, self)
         self.automation_unsub = self.hass.bus.async_listen("automation_triggered", self.automation_triggered)
         self.spawn(self.policy_watchdog())
+        from .tracking import Tracker
+        self.tracking = Tracker(self)
+        try:
+            await self.tracking.start()
+        except Exception as error:
+            self.tracking.exception("ha.tracking_start_failed", error)
 
     def payload(self, configuration=None, revision=None, history=None):
         return {"schema": 2, "revision": self.revision if revision is None else revision,
@@ -359,8 +366,17 @@ class Manager:
         from . import Runtime
         if self.endpoint_pool is None:
             from .endpoint import EndpointPool
+            def observe(event, room_id, client, error=None):
+                tracker = getattr(self, "tracking", None)
+                if tracker:
+                    details = {"room_id": room_id, "endpoint_boot_id": client.boot.hex(),
+                               "connection_id": client.connection.hex()}
+                    if error is None:
+                        tracker.emit("endpoint." + event, **details)
+                    else:
+                        tracker.exception("endpoint." + event, error, **details)
             self.endpoint_pool = EndpointPool(source_handler=self.handle_local_request,
-                                              wake_handler=self.handle_local_wake)
+                                              wake_handler=self.handle_local_wake, observer=observe)
         ids = {r["room_id"] for r in self.configuration["rooms"]}
         failed = False
         for room_id in list(self.runtimes):
@@ -435,8 +451,11 @@ class Manager:
         async def open_idle():
             try:
                 await self.endpoint_pool.open(room_id, config)
-            except Exception:
-                pass  # Availability remains false/unknown; next bounded retry uses a fresh authenticated stream.
+            except Exception as error:
+                tracking = getattr(self, "tracking", None)
+                if tracking:
+                    tracking.exception("endpoint.open_failed", error, room_id=room_id)
+                # Availability remains false/unknown; next bounded retry uses a fresh authenticated stream.
             finally:
                 if self.pool_tasks.get(room_id) is asyncio.current_task():
                     self.pool_tasks.pop(room_id, None)
@@ -779,6 +798,12 @@ class Manager:
         task = self.hass.async_create_background_task(coro, "intercom manager")
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
+        def completed(done):
+            if not done.cancelled() and done.exception() is not None:
+                tracking = getattr(self, "tracking", None)
+                if tracking:
+                    tracking.exception("ha.task_failed", done.exception())
+        task.add_done_callback(completed)
         return task
 
     async def diagnostic_load(self):
@@ -854,6 +879,10 @@ class Manager:
             return
         if data.get("terminal") and any(e.get("terminal") is True and e.get("source") == "client_reported" for e in record["events"]):
             return
+        tracking = getattr(self, "tracking", None)
+        if tracking:
+            tracking.emit("call.event", room_id=record["room_id"], call_id=call_id,
+                          origin=source, evidence=data)
         event = {"server_utc": datetime.now(timezone.utc).isoformat(), "source": source, **deepcopy(data)}
         record["events"] = (record["events"] + [event])[-40:]
         self.diagnostic_dirty = True
@@ -1550,6 +1579,9 @@ class Manager:
             "room_ids": list(call.get("initial_room_ids", call["room_ids"])),
             "started_at": call["started_at"], "ended_at": None, "duration_seconds": None,
             "outcome": "unfinished", "reason": "IN_PROGRESS", "timing": "in_progress"}
+        tracking = getattr(self, "tracking", None)
+        if tracking:
+            tracking.call_log("started", item)
         async def save():
             async with self.lock:
                 before = self.history
@@ -1592,6 +1624,9 @@ class Manager:
             raise Refused("HISTORY_UNAVAILABLE") from None
 
     async def record(self, item):
+        tracking = getattr(self, "tracking", None)
+        if tracking:
+            tracking.call_log("ended", item)
         call_id = item["call_id"]
         started = self.history_starts.get(call_id)
         if started is not None and started is not asyncio.current_task() and not started.done():
@@ -1669,4 +1704,7 @@ class Manager:
             await asyncio.gather(*tasks, return_exceptions=True)
             self.tasks.difference_update(tasks)
         self.history_starts.clear()
+        tracking = getattr(self, "tracking", None)
+        if tracking:
+            await tracking.close()
         self.listeners.clear()

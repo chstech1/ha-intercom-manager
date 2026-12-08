@@ -136,6 +136,7 @@ async def diagnostics(manager, user, principal, connection, msg):
                         "listener_failures": manager.listener_failures,
                         "runtime_cleanup_failures": manager.runtime_cleanup_failures,
                         "runtime_cleanup_pending": len(set(manager.runtimes) - {r["room_id"] for r in manager.configuration["rooms"]})},
+        "tracking": manager.tracking.status() if getattr(manager, "tracking", None) else {"state": "unavailable"},
         "call_diagnostics": deepcopy(manager.diagnostic_records),
         "diagnostic_persistence": {"write_failures": manager.diagnostic_write_failures,
                                    "load_failed": manager.diagnostic_load_failed,
@@ -145,6 +146,81 @@ async def diagnostics(manager, user, principal, connection, msg):
         "rooms": [{"room_id": rid, "backend": r.backend, "state": r.state, "reason": r.reason,
                    "metrics": deepcopy(r.last_metrics)} for rid, r in manager.runtimes.items()],
         "limitations": ["Acoustic acceptance requires physical tests", "ICM3 does not support manual answer or volume control"]}
+
+
+async def tracking_query(manager, user, principal, connection, msg):
+    admin(user)
+    from datetime import datetime, timezone
+    tracker = getattr(manager, "tracking", None)
+    if tracker is None:
+        raise Refused("TRACKING_UNAVAILABLE")
+    try:
+        after = datetime.fromisoformat(msg["after"])
+        before = datetime.fromisoformat(msg["before"])
+        if after.tzinfo is None or before.tzinfo is None or after > before:
+            raise ValueError
+        limit = msg.get("limit", 200)
+        if type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError
+        room_id = msg.get("room_id")
+        if room_id is not None:
+            from uuid import UUID
+            room_id = str(UUID(room_id))
+    except (ValueError, TypeError):
+        raise Refused("INVALID_TRACKING_QUERY") from None
+    cursor = msg.get("cursor")
+    if cursor is not None:
+        import re
+        if (type(cursor) is not dict or set(cursor) != {"ha_session", "sequence"}
+                or not isinstance(cursor["ha_session"], str) or not re.fullmatch("[0-9a-f]{32}", cursor["ha_session"])
+                or type(cursor["sequence"]) is not int or cursor["sequence"] < 1):
+            raise Refused("INVALID_TRACKING_CURSOR")
+    result = await manager.hass.async_add_executor_job(tracker.journal.query,
+        after.astimezone(timezone.utc).isoformat(), before.astimezone(timezone.utc).isoformat(), limit, room_id, cursor)
+    return {**result, "persistence": tracker.journal.status(), "absence_means": "unverified"}
+
+
+async def tracking_configure(manager, user, principal, connection, msg):
+    admin(user)
+    tracker = getattr(manager, "tracking", None)
+    if tracker is None:
+        raise Refused("TRACKING_UNAVAILABLE")
+    return await tracker.configure(msg["speaker_device_ids"])
+
+
+async def browser_attempt(manager, user, principal, connection, msg):
+    from .tracking import BROWSER_CODES
+    import re, time
+    room_id = msg["room_id"]
+    if not user.is_admin and not manager.permitted(user.id, room_id):
+        raise Refused("NOT_AUTHORIZED")
+    if room_id not in manager.runtimes:
+        raise Refused("UNKNOWN_ROOM")
+    if (msg.get("frontend_build", "unknown") not in ("unknown", "0.5.0b8-tracking")
+            or msg["code"] not in BROWSER_CODES or not re.fullmatch(r"[A-Za-z0-9_-]{22}\.[0-9]{1,10}", msg["attempt_id"])
+            or type(msg["elapsed_ms"]) is not int or not 0 <= msg["elapsed_ms"] <= 3600000):
+        raise Refused("INVALID_REQUEST")
+    tracker = getattr(manager, "tracking", None)
+    if tracker is None:
+        return {"accepted": False, "durable": False}
+    rates = getattr(tracker, "browser_rates", None)
+    if rates is None:
+        tracker.browser_rates = rates = {}
+    now = time.monotonic()
+    # Global fixed cap plus per-user/room bucket; no caller can grow an unbounded map.
+    for key in list(rates):
+        if now - rates[key][0] >= 60:
+            rates.pop(key)
+    key = (user.id, room_id)
+    started, count = rates.get(key, (now, 0))
+    if count >= 60 or key not in rates and len(rates) >= 128:
+        return {"accepted": False, "durable": False}
+    rates[key] = (started, count + 1)
+    tracker.emit("browser.attempt", room_id=room_id, attempt_id=msg["attempt_id"], code=msg["code"],
+                 elapsed_ms=msg["elapsed_ms"], secure_context=msg["secure_context"],
+                 visible=msg["visible"], synthetic_silence=msg["synthetic_silence"],
+                 origin="client_reported", frontend_build=msg.get("frontend_build", "unknown"))
+    return {"accepted": True, "durable": False}
 
 
 async def start_call(manager, user, principal, connection, msg):
@@ -286,6 +362,14 @@ COMMANDS = (
     command("remove_endpoint", {**REV, probatio.Required("endpoint_ref"): str}, remove_endpoint),
     command("history", {probatio.Optional("offset"): int, probatio.Optional("limit"): int}, history),
     command("delete_history", REV, delete_history), command("diagnostics", {}, diagnostics),
+    command("tracking_query", {probatio.Required("after"): str, probatio.Required("before"): str,
+        probatio.Optional("limit"): int, probatio.Optional("room_id"): str, probatio.Optional("cursor"): dict}, tracking_query),
+    command("tracking_configure", {probatio.Required("speaker_device_ids"): list}, tracking_configure),
+    command("browser_attempt", {probatio.Required("room_id"): str, probatio.Required("attempt_id"): str,
+        probatio.Required("code"): str, probatio.Required("elapsed_ms"): int,
+        probatio.Optional("frontend_build"): str,
+        probatio.Required("secure_context"): bool, probatio.Required("visible"): bool,
+        probatio.Required("synthetic_silence"): bool}, browser_attempt),
     command("start_call", {probatio.Optional("source"): str, probatio.Optional("target_room_ids"): list,
         probatio.Optional("group_id"): str,
         probatio.Required("mode"): str, probatio.Optional("answer_policy"): str,

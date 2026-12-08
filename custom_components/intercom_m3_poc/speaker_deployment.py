@@ -262,7 +262,7 @@ def _parse_metadata(data: bytes, target: SpeakerTarget, approved_build=None) -> 
         raise PreflightError("INVALID_METADATA") from None
 
 
-async def _run_fixed(target, credentials, command, input_data=None, duration=None, allow_gate=False):
+async def _run_fixed(target, credentials, command, input_data=None, duration=None, allow_gate=False, output_limit=OUTPUT_LIMIT):
     """Read fixed metadata once from an explicitly enrolled target; no retries.
 
     Caller owns HA admin authorization and secret custody. This function neither
@@ -306,7 +306,7 @@ async def _run_fixed(target, credentials, command, input_data=None, duration=Non
             if not client.verified or connection.get_extra_info("peername")[:2] != (target.host, target.port):
                 raise PreflightError("HOST_KEY_REJECTED")
             process = await connection.create_process(command, encoding=None,
-                request_pty=False, env={}, window=OUTPUT_LIMIT, max_pktsize=OUTPUT_LIMIT)
+                request_pty=False, env={}, window=output_limit, max_pktsize=min(output_limit, 32768))
             if input_data is not None:
                 process.stdin.write(input_data)
                 await process.stdin.drain()
@@ -318,7 +318,7 @@ async def _run_fixed(target, credentials, command, input_data=None, duration=Non
                 parts = []
                 while chunk := await stream.read(1024):
                     size += len(chunk)
-                    if size > OUTPUT_LIMIT:
+                    if size > output_limit:
                         raise PreflightError("OUTPUT_LIMIT")
                     parts.append(chunk)
                 return b"".join(parts)

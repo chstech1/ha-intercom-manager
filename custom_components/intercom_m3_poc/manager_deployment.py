@@ -271,6 +271,16 @@ class DeploymentManager:
 
     async def _save(self, state):
         await self.store.async_save(deepcopy(state))
+        for device_id, row in state["devices"].items():
+            previous = self.state.get("devices", {}).get(device_id, {}).get("operation")
+            operation = row.get("operation")
+            if operation != previous and operation is not None:
+                observer = getattr(self, "tracking_observer", None)
+                if observer:
+                    observer("deployment.operation", room_id=device_id,
+                             operation_id=operation["operation_id"], action=operation["action"],
+                             stage=operation["stage"], code=operation.get("reason"),
+                             mutation_started=operation.get("mutation_started", False))
         self.state = state
 
     def _admit(self, expected, device_id=None):

@@ -88,3 +88,8 @@ Do not attach private keys, certificates, tokens, complete configuration dumps, 
 Project-authored integration, frontend, helpers, tone and icon are licensed under [Apache-2.0](LICENSE). See [NOTICE.md](NOTICE.md) and [THIRD_PARTY.json](THIRD_PARTY.json) for upstream provenance and third-party license notices.
 
 For source provenance, offline tests, and deployment limitations, see [SOURCE.md](SOURCE.md).
+
+
+## Diagnostic tracking lab candidate
+
+A separate, **not deployed** spare-speaker candidate adds continuous room, network, process, audio and call-lifecycle evidence. See [the lab runbook](docs/DIAGNOSTIC-TRACKING-LAB.md) for coverage, bounded retention, time-window queries, rollback and physical tests. Do not install it on a client production system before spare-speaker acceptance.

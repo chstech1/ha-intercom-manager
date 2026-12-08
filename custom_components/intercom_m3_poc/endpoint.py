@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import hashlib
+import math
 import ipaddress
 import ssl
 import struct
@@ -41,6 +43,30 @@ MAX_CLOCK_UNCERTAINTY_US = 100_000
 CLOCK_MEDIA_EXPIRY_US = 2_000_000
 CLOCK_FRESH_S = 3.0
 UNKNOWN_PROGRESS_MS = 2**32 - 1
+
+
+class AudioLevels:
+    """Scalar summaries of already-authorized media; never retain samples."""
+    def __init__(self):
+        self.frames = self.nonzero_frames = self.clipped_samples = self.peak_max = 0
+        self.last_peak = self.last_rms = 0
+
+    def observe(self, pcm):
+        if len(pcm) != SAMPLES * 2:
+            return
+        values = struct.unpack("<" + "h" * SAMPLES, pcm)
+        peak = max(abs(v) for v in values)
+        self.frames += 1
+        self.nonzero_frames += peak > 0
+        self.clipped_samples += sum(abs(v) >= 32767 for v in values)
+        self.peak_max = max(self.peak_max, peak)
+        self.last_peak = peak
+        self.last_rms = round(math.sqrt(sum(v * v for v in values) / SAMPLES), 2)
+
+    def summary(self):
+        return {"frames": self.frames, "nonzero_frames": self.nonzero_frames,
+                "clipped_samples": self.clipped_samples, "peak_max": self.peak_max,
+                "last_peak": self.last_peak, "last_rms": self.last_rms}
 
 
 class EndpointEnded(Exception):
@@ -188,6 +214,7 @@ class EndpointClient:
         self.connection = self.boot = ZERO16
         self.tx_sequence = self.rx_sequence = self.tx_media_sequence = self.rx_media_sequence = 0
         self.clock = ClockRelation()
+        self.audio_levels = {"to_speaker": AudioLevels(), "from_speaker": AudioLevels()}
         self.control: asyncio.Queue[tuple[int, bytes, bytes, int]] = asyncio.Queue(maxsize=16)
         self.audio: deque[tuple[int, int, bytes]] = deque(maxlen=3)
         self.audio_ready = asyncio.Event()
@@ -354,6 +381,7 @@ class EndpointClient:
             raise EndpointEnded("START_STATE_INVALID")
         if self.answer_policy == "ring" and self.config.endpoint_profile != 4:
             raise EndpointEnded("ANSWER_POLICY_UNSUPPORTED")
+        self.audio_levels = {"to_speaker": AudioLevels(), "from_speaker": AudioLevels()}
         label = b"HA PoC"
         mode = 1 if self.mode == "full_duplex" else 2
         await self.send_control(2, START.pack(
@@ -460,6 +488,8 @@ class EndpointClient:
                 self.control.task_done()
             self.last_tx = asyncio.get_running_loop().time()
             if kind == 1:
+                if not from_control:
+                    self.audio_levels["to_speaker"].observe(pcm)
                 self.last_audio_tx = self.last_tx
 
     async def reader_loop(self) -> None:
@@ -526,6 +556,7 @@ class EndpointClient:
                     max(0, int(now * 1_000_000) - local_generated) // 1_000)
                 if self.capture.full():
                     self.capture.get_nowait()
+                self.audio_levels["from_speaker"].observe(tail[AUDIO.size:])
                 self.capture.put_nowait((int(now * 1_000_000), age, tail[AUDIO.size:]))
                 self.last_rx = now
             elif kind == 7:
@@ -937,6 +968,7 @@ class EndpointClient:
                 or answer_policy not in ("ring", "drop_in")):
             raise EndpointEnded("CALL_BIND_INVALID")
         self.call, self.owner = call_id, owner_generation
+        self.audio_levels = {"to_speaker": AudioLevels(), "from_speaker": AudioLevels()}
         self.mode, self.mode_generation = mode, mode_generation
         self.renewal_authorize, self.answer_policy = authorize, answer_policy
         self.last_status_report_us = -1
@@ -1010,7 +1042,9 @@ class EndpointPool:
     """Manager-owned single authenticated stream per enrolled profile4 room."""
 
     def __init__(self, *, source_handler: Callable[..., Awaitable[None]],
-                 wake_handler: Callable[..., Awaitable[None]] | None = None) -> None:
+                 wake_handler: Callable[..., Awaitable[None]] | None = None,
+                 observer=None) -> None:
+        self.observer = observer
         self.source_handler = source_handler
         self.wake_handler = wake_handler
         self.entries: dict[str, tuple[EndpointClient, list[asyncio.Task]]] = {}
@@ -1018,6 +1052,13 @@ class EndpointPool:
         self.closed = False
         self.configurations: dict[str, EndpointConfig] = {}
         self.last_errors: dict[str, str] = {}
+
+    def observe(self, event, room_id, client, error=None):
+        if self.observer is not None:
+            try:
+                self.observer(event, room_id, client, error)
+            except Exception:
+                pass  # Diagnostics must never alter authenticated transport ownership.
 
     async def _open(self, room_id: str, config: EndpointConfig) -> EndpointClient:
         if (self.closed or config.endpoint_profile != 4 or room_id != str(config.expected_uuid)
@@ -1038,19 +1079,28 @@ class EndpointPool:
             await _bootstrap(client, tasks)
             if self.closed or self.configurations.get(room_id) != config:
                 raise EndpointEnded("POOL_CONFIGURATION_CHANGED")
-        except BaseException:
+        except BaseException as error:
+            if isinstance(error, Exception):
+                self.observe("open_failed", room_id, client, error)
             await _stop_transport(client, tasks)
             raise
         self.entries[room_id] = (client, tasks)
         self.last_errors.pop(room_id, None)
+        self.observe("connected", room_id, client)
         watched = list(tasks)
         async def watch() -> None:
             try:
                 await asyncio.wait(watched, return_when=asyncio.FIRST_COMPLETED)
                 for task in watched:
+                    if task.done() and not task.cancelled() and task.exception():
+                        error = task.exception()
+                        self.observe("transport_failed", room_id, client, error)
+                        code = str(error) if isinstance(error, EndpointEnded) else type(error).__name__
+                        self.last_errors[room_id] = code if re.fullmatch(r"[A-Z0-9_]{1,64}", code) else type(error).__name__
                     task.cancel()
                 await asyncio.gather(*watched, return_exceptions=True)
                 await client.close()
+                self.observe("disconnected", room_id, client)
             except asyncio.CancelledError:
                 raise
         # The watcher observes only the three transport tasks, never itself.

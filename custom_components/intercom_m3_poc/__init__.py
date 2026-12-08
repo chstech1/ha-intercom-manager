@@ -824,10 +824,12 @@ async def ws_list_devices(hass, connection, msg) -> None:
         probatio.Required("device_id"): str,
         probatio.Required("browser_instance_id"): str,
         probatio.Required("mode"): str,
+        probatio.Optional("attempt_id"): str,
     }
 )
 @websocket_api.async_response
 async def ws_start(hass, connection, msg) -> None:
+    runtime = None
     try:
         runtime = _runtime(hass, device_id=msg["device_id"])
         if msg["device_id"] != runtime.device_id:
@@ -836,10 +838,19 @@ async def ws_start(hass, connection, msg) -> None:
         owner = runtime.start(
             connection, principal, _decode_id(msg["browser_instance_id"]), msg["mode"]
         )
+        tracking = getattr(getattr(runtime, "manager", None), "tracking", None)
+        trace_id = msg.get("attempt_id")
+        if tracking and isinstance(trace_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{22}\.[0-9]{1,10}", trace_id):
+            tracking.emit("browser.admitted", room_id=runtime.device_id, attempt_id=trace_id,
+                          call_id=_b64(owner.call_id))
         if runtime.manager is not None:
             await runtime.manager.wait_history_start(_b64(owner.call_id))
         await runtime.wait_for_availability_probe()
     except Refused as err:
+        tracking = getattr(getattr(runtime, "manager", None), "tracking", None)
+        if tracking:
+            tracking.emit("browser.admission_failed", room_id=runtime.device_id,
+                          code=str(err) if SAFE_REASON.fullmatch(str(err)) else "REFUSED")
         _send_error(connection, msg, str(err))
         return
     connection.send_result(
@@ -1352,6 +1363,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await deployment.close()
     else:
         component.deployment = deployment
+        deployment.tracking_observer = manager.tracking.emit if manager.tracking else None
         deployment.bind_runtime(manager.deployment_target_busy,
             manager.deployment_quiesce_target, manager.deployment_installed)
     try:
