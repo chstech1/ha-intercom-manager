@@ -944,7 +944,7 @@ CLIENT_REASONS = {"watchdog", "control_lost", "media_ended", "user_hangup", "pag
     {probatio.Required("type"): "intercom_native/call_diagnostic", **OWNER_SCHEMA,
      probatio.Required("snapshot"): dict, probatio.Optional("terminal"): bool,
      probatio.Optional("client_reason"): str, probatio.Optional("playback_frames"): int,
-     probatio.Optional("playback_epoch"): str})
+     probatio.Optional("playback_epoch"): str, probatio.Optional("audio"): dict})
 @websocket_api.async_response
 async def ws_call_diagnostic(hass, connection, msg) -> None:
     try:
@@ -961,6 +961,12 @@ async def ws_call_diagnostic(hass, connection, msg) -> None:
         snapshot = _browser_watchdog_snapshot(msg["snapshot"])
         if snapshot is None:
             raise Refused("INVALID_REQUEST")
+        audio = None
+        if "audio" in msg:
+            from .tracking import browser_audio
+            audio = browser_audio(msg["audio"])
+            if audio is None:
+                raise Refused("INVALID_REQUEST")
         import time
         # Ephemeral owner-bound playback evidence for recovery rearming. It is
         # deliberately not added to the bounded persistent diagnostic record.
@@ -996,6 +1002,10 @@ async def ws_call_diagnostic(hass, connection, msg) -> None:
         elif now - rates.get(msg["call_id"], -10) >= 5:
             rates[msg["call_id"]] = now
             manager.diagnostic_event(msg["call_id"], "client_reported", {"snapshot": snapshot})
+            tracking = getattr(manager, "tracking", None)
+            if tracking and audio is not None:
+                tracking.emit("browser.audio", room_id=binding[2], call_id=msg["call_id"],
+                              origin="client_reported", audio=audio)
         connection.send_result(msg["id"], {"accepted": True, "durable": False})
     except Refused as err:
         _send_error(connection, msg, str(err))

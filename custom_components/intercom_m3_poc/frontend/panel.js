@@ -30,10 +30,29 @@ function reportAttempt(panel, code, silent) {
       !/^[A-Za-z0-9_-]{22}\.[0-9]{1,10}$/.test(panel.attemptTrace || "")) return;
   const elapsed = Math.min(3600000, Math.max(0, Math.round(performance.now() - panel.attemptTraceStart)));
   const message = {type:"intercom_native/browser_attempt", room_id:panel.selectedDeviceId,
-    attempt_id:panel.attemptTrace, code, elapsed_ms:elapsed, frontend_build:"0.5.0b8-tracking",
+    attempt_id:panel.attemptTrace, code, elapsed_ms:elapsed, frontend_build:"0.5.0b8-tracking-r2",
     secure_context: Boolean(isSecureContext && location.protocol === "https:"),
     visible:document.visibilityState === "visible", synthetic_silence:Boolean(silent)};
   sendCallDiagnostic(panel._hass?.connection, message, true);
+}
+
+function browserAudio(panel) {
+  const track = panel.stream?.getAudioTracks?.()[0];
+  let settings = {}; try { settings = track?.getSettings?.() || {}; } catch {}
+  const count = key => Number.isSafeInteger(panel.metrics[key]) && panel.metrics[key] >= 0 ? panel.metrics[key] : 0;
+  const ms = value => Number.isFinite(value) ? Math.min(60000, Math.max(0, Math.round(value * 1000))) : 0;
+  return {capture_frames:count("captureFrames"), nonzero_capture_frames:count("nonzeroCaptureFrames"),
+    rendered_frames:count("renderedFrames"), tx_drops:count("txDrops"), rx_drops:count("rxDrops"),
+    capture_peak:Number.isFinite(panel.metrics.capturePeak) ? Math.min(1, Math.max(0, panel.metrics.capturePeak / 32768)) : 0,
+    sample_rate:panel.ctx?.sampleRate || 0, output_latency_ms:ms(panel.ctx?.outputLatency),
+    base_latency_ms:ms(panel.ctx?.baseLatency), socket_buffer_bytes:panel.ws?.bufferedAmount || 0,
+    soft_muted:Boolean(panel.softMuted), track_enabled:track ? Boolean(track.enabled) : null,
+    track_muted:track ? Boolean(track.muted) : null, track_live:track ? track.readyState === "live" : null,
+    echo_cancellation:typeof settings.echoCancellation === "boolean" ? settings.echoCancellation : null,
+    noise_suppression:typeof settings.noiseSuppression === "boolean" ? settings.noiseSuppression : null,
+    automatic_gain:typeof settings.autoGainControl === "boolean" ? settings.autoGainControl : null,
+    output_ready:Boolean(panel.outputReady()), using_output_element:Boolean(panel.outputAudio),
+    input_kind:["microphone","synthetic_silence"].includes(panel.metrics.callerInput) ? panel.metrics.callerInput : "unknown"};
 }
 
 function b64url(value, bytes) {
@@ -369,7 +388,7 @@ class IntercomM3PocPanel extends HTMLElement {
       const context=["running","suspended","interrupted","closed"].includes(this.ctx?.state)?this.ctx.state:"unknown";
       const backendState=["PREPARING","CONNECTING","ACTIVE_FULL","ACTIVE_SPEAKER_ONLY"].includes(this.metrics.backend)?this.metrics.backend:"other";
       this.metrics.watchdog={frontendBuild:"0.4.10",captureStalled,outputStalled,contextRunning:context==="running",captureAgeMs:age(this.lastCapture||this.mediaStarted),outputAgeMs:age(outputStamp||this.mediaStarted),contextState:context,backendState,callMode:explicitOneWay?"speaker_only":"full_duplex",lastActiveMode:["speaker_only","full_duplex"].includes(this.lastActiveMode)?this.lastActiveMode:"unknown",roomMuted:typeof this.metrics.server?.room_mic_muted==="boolean"?this.metrics.server.room_mic_muted:null,expectRoomPlayback};
-      if(this.callId&&now-(this.lastDiagnostic??-Infinity)>=5000){this.lastDiagnostic=now;this.lastPlaybackReport=now;sendCallDiagnostic(this._hass?.connection,{type:"intercom_native/call_diagnostic",call_id:this.callId,owner_generation:this.ownerGeneration,snapshot:this.metrics.watchdog,...(this.recoveryHealth?{playback_frames:this.metrics.renderedFrames,playback_epoch:this.captureEpoch}: {})},true);}
+      if(this.callId&&now-(this.lastDiagnostic??-Infinity)>=5000){this.lastDiagnostic=now;this.lastPlaybackReport=now;sendCallDiagnostic(this._hass?.connection,{type:"intercom_native/call_diagnostic",call_id:this.callId,owner_generation:this.ownerGeneration,snapshot:this.metrics.watchdog,audio:browserAudio(this),...(this.recoveryHealth?{playback_frames:this.metrics.renderedFrames,playback_epoch:this.captureEpoch}: {})},true);}
       else if(this.callId&&this.recoveryHealth&&now-(this.lastPlaybackReport??-Infinity)>=1000){this.lastPlaybackReport=now;sendCallDiagnostic(this._hass?.connection,{type:"intercom_native/call_diagnostic",call_id:this.callId,owner_generation:this.ownerGeneration,snapshot:this.metrics.watchdog,playback_frames:this.metrics.renderedFrames,playback_epoch:this.captureEpoch});}
       if(this.inflight&&(captureStalled||outputStalled||this.ctx?.state!=="running")&&elapsed>2000){this.cleanup("Media progress stopped.",true);return;}
     }

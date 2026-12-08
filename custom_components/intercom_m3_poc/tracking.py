@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import math
 import os
@@ -13,6 +14,11 @@ import stat
 import time
 import traceback
 import uuid
+import platform
+import resource
+import shutil
+import sys
+from importlib import metadata
 
 TOKEN = re.compile(r"^[A-Za-z0-9_.:@+-]{1,160}$")
 KEY = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
@@ -70,6 +76,67 @@ def fault(error):
         if isinstance(code, str) and re.fullmatch(r"[A-Z0-9_]{1,80}", code):
             value["tls_" + attribute] = code
     return value
+
+
+def host_resources(root):
+    root = Path(root)
+    while not root.exists():
+        root = root.parent
+    usage = resource.getrusage(resource.RUSAGE_SELF)
+    result = {"cpu_user_seconds": round(usage.ru_utime, 3), "cpu_system_seconds": round(usage.ru_stime, 3),
+              "max_rss_kb": int(usage.ru_maxrss / 1024) if sys.platform == "darwin" else int(usage.ru_maxrss),
+              "process_id": os.getpid(), "journal_free_bytes": shutil.disk_usage(root).free}
+    if Path("/proc/self/status").is_file():
+        for line in Path("/proc/self/status").read_text().splitlines():
+            if line.startswith("VmRSS:"):
+                result["rss_kb"] = int(line.split()[1])
+            elif line.startswith("Threads:"):
+                result["threads"] = int(line.split()[1])
+        result["fd_count"] = len(list(Path("/proc/self/fd").iterdir()))
+    return result
+
+
+def provenance():
+    try:
+        ha_version = metadata.version("homeassistant")
+    except metadata.PackageNotFoundError:
+        ha_version = "unknown"
+    root = Path(__file__).parent
+    build = hashlib.sha256()
+    for path in sorted(root.rglob("*")):
+        if (path.is_file() and not path.is_symlink() and "__pycache__" not in path.parts
+                and (path.suffix in {".py", ".js", ".sh"} or path.name == "manifest.json")):
+            build.update(str(path.relative_to(root)).encode() + b"\0")
+            build.update(hashlib.sha256(path.read_bytes()).digest())
+    return {"integration_version": json.loads((root / "manifest.json").read_text())["version"],
+            "integration_build_sha256": build.hexdigest(), "ha_version": ha_version,
+            "python_version": platform.python_version(), "os": platform.system(),
+            "kernel_release": re.sub(r"[^A-Za-z0-9_.+-]", "_", platform.release())[:160]}
+
+
+def browser_audio(value):
+    """Owner-bound scalar browser evidence. No device labels/IDs, URLs or audio arrays."""
+    integers = {"capture_frames": (0, 2**53-1), "nonzero_capture_frames": (0, 2**53-1),
+        "rendered_frames": (0, 2**53-1), "tx_drops": (0, 2**53-1), "rx_drops": (0, 2**53-1),
+        "sample_rate": (0, 384000), "output_latency_ms": (0, 60000), "base_latency_ms": (0, 60000),
+        "socket_buffer_bytes": (0, 2**32-1)}
+    booleans = {"soft_muted", "track_enabled", "track_muted", "track_live", "echo_cancellation",
+                "noise_suppression", "automatic_gain", "output_ready", "using_output_element"}
+    if type(value) is not dict or not set(value) <= set(integers) | booleans | {"capture_peak", "input_kind"} or len(value)>24:
+        return None
+    for key, item in value.items():
+        if key in integers:
+            if type(item) is not int or not integers[key][0] <= item <= integers[key][1]:
+                return None
+        elif key in booleans:
+            if item is not None and type(item) is not bool:
+                return None
+        elif key == "capture_peak":
+            if type(item) not in (int, float) or not math.isfinite(item) or not 0 <= item <= 1:
+                return None
+        elif item not in ("microphone", "synthetic_silence", "unknown"):
+            return None
+    return clean(value)
 
 
 class Journal:
@@ -251,7 +318,8 @@ class Tracker:
         self.journal.writer = self.manager.hass.async_create_background_task(self.journal.run(), "intercom journal")
         self.stop_unsub = self.manager.hass.bus.async_listen("homeassistant_stop",
             lambda event: self.emit("ha.stop_requested", code="HOME_ASSISTANT_STOP"))
-        self.emit("ha.started", code="INTEGRATION_STARTED")
+        self.emit("ha.started", code="INTEGRATION_STARTED",
+                  **(await self.manager.hass.async_add_executor_job(provenance)))
         self.task = self.manager.hass.async_create_background_task(self.run(), "intercom room tracking")
         self.speaker_task = self.manager.hass.async_create_background_task(self.speakers(), "intercom speaker tracking")
 
@@ -333,6 +401,8 @@ class Tracker:
                     "report_age_ms": runtime.report_age_ms(), "connection_present": bool(entry),
                     "clock_fresh": bool(clock and clock.fresh(runtime.session.clock())),
                     "endpoint_code": pool.last_errors.get(room_id, "NONE") if pool else "NO_POOL",
+                    "native_health_bits": getattr(entry[0], "status_health", None) if entry else None,
+                    "native_status": getattr(entry[0], "status", None) if entry else None,
                     "call_id": active_call_id,
                     "metrics": {k: v for k, v in runtime.last_metrics.items() if k in METRICS}}
                 previous = self.rooms.get(room_id)
@@ -357,13 +427,24 @@ class Tracker:
 
     async def run(self):
         previous = time.monotonic()
+        previous_wall = time.time()
+        resources_at = -100.0
         while not self.stopping:
             now = time.monotonic()
+            wall = time.time()
+            step_ms = int(((wall - previous_wall) - (now - previous)) * 1000)
+            if abs(step_ms) >= 1000:
+                self.emit("ha.clock_changed", wall_step_ms=step_ms)
+            previous_wall = wall
             if now - previous > 15:
                 self.emit("ha.sampling_gap", elapsed_ms=int((now - previous) * 1000))
             previous = now
             try:
                 await self.sample()
+                if now - resources_at >= 30:
+                    system = await self.manager.hass.async_add_executor_job(host_resources, self.journal.root.parent)
+                    self.emit("ha.resources", resources=system, logger=self.journal.status())
+                    resources_at = now
             except asyncio.CancelledError:
                 raise
             except Exception as error:

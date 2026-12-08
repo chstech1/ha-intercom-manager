@@ -13,6 +13,20 @@ mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
 Journal, Tracker = mod.Journal, mod.Tracker
 ROOM = '11111111-1111-4111-8111-111111111111'
 
+# Resource and build evidence remains scalar even before the journal directory exists.
+with tempfile.TemporaryDirectory() as temp:
+    resources=mod.host_resources(Path(temp)/'not-created'/'journal')
+    assert resources['journal_free_bytes']>0 and resources['max_rss_kb']>0
+    mod.clean(resources);mod.clean(mod.provenance())
+valid_audio={'capture_frames':10,'capture_peak':.5,'track_live':True,'soft_muted':False,
+             'sample_rate':48000,'input_kind':'microphone','echo_cancellation':None}
+assert mod.browser_audio(valid_audio)==valid_audio
+for invalid in (valid_audio|{'deviceId':'SECRET'},valid_audio|{'capture_peak':2},
+                valid_audio|{'capture_peak':float('nan')},valid_audio|{'capture_frames':True},
+                valid_audio|{'track_live':'yes'},valid_audio|{'input_kind':[]},
+                valid_audio|{'samples':[0,1]}):
+    assert mod.browser_audio(invalid) is None
+
 async def main():
     with tempfile.TemporaryDirectory() as temp:
         journal = Journal(Path(temp) / 'journal')

@@ -4,7 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import probatio
 root=Path(__file__).parent.parent/'custom_components/intercom_m3_poc'
-pkg=types.ModuleType('fixture');pkg.__path__=[];sys.modules['fixture']=pkg
+pkg=types.ModuleType('fixture');pkg.__path__=[str(root)];sys.modules['fixture']=pkg
 class Refused(ValueError): pass
 ns={'__name__':'fixture','__package__':'fixture','re':re,'base64':base64,'Any':object,'Refused':Refused}
 init=ast.parse((root/'__init__.py').read_text(encoding='utf8'))
@@ -64,6 +64,21 @@ async def main():
  c=Conn();await ns['ws_call_diagnostic'](h,c,msg);assert c.result=={'accepted':True,'durable':False};await flush(m)
  assert store.data['calls'][0]['events'][-1]['snapshot']==snapshot
  # Optional rearm evidence is current-owner/epoch bound and never persisted.
+ audio_events=[]
+ m.tracking=SimpleNamespace(emit=lambda *args,**kw:audio_events.append((args,kw)))
+ audio=msg|{'audio':{'capture_frames':10,'capture_peak':.25,'track_live':True}}
+ schemas['ws_call_diagnostic']({k:v for k,v in audio.items() if k!='id'})
+ m.diagnostic_rates.pop(cid,None)
+ await ns['ws_call_diagnostic'](h,Conn(),audio)
+ assert audio_events[-1][0]==('browser.audio',) and audio_events[-1][1]['call_id']==cid
+ assert audio_events[-1][1]['audio']['capture_peak']==.25
+ before_audio=len(audio_events)
+ await ns['ws_call_diagnostic'](h,Conn(),audio);assert len(audio_events)==before_audio
+ bad=Conn();await ns['ws_call_diagnostic'](h,bad,audio|{'audio':{'deviceId':'SECRET'}})
+ assert bad.error=='INVALID_REQUEST' and len(audio_events)==before_audio
+ r.principal='mallory';bad=Conn();await ns['ws_call_diagnostic'](h,bad,audio)
+ assert bad.error=='NOT_OWNER' and len(audio_events)==before_audio
+ r.principal='alice';m.tracking=None
  r.current_owner=lambda candidate:r.session.owner is candidate
  r.session.owner=owner;owner.recovery_epoch='0123456789ABCDEF';owner.recovery_playback=None
  healthy=snapshot|{'outputStalled':False,'outputAgeMs':0,'expectRoomPlayback':True,'backendState':'ACTIVE_FULL'}

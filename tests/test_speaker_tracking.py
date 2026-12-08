@@ -28,13 +28,26 @@ with tempfile.TemporaryDirectory(prefix='intercom-tracking-fixture.',dir='/tmp')
  write('pids/linux-voice-assistant-cpp','42');write('proc/42/stat',' '.join(['42','(voice)','S']+['0']*18+['777'])+'\n')
  env=os.environ|{'INTERCOM_DIAGNOSTICS_ROOT':folder}
  def run(*args):return subprocess.run(['/bin/sh',str(collector),*args],env=env,capture_output=True,text=True,timeout=12)
- sampled=run('sample');assert sampled.returncode==0,sampled.stderr
- sample=json.loads(sampled.stdout);assert sample['voice']=={'pid':42,'start_ticks':777}
+ sampled=run('sample')
+ if sampled.returncode:
+  debug=subprocess.run(['/bin/sh','-x',str(collector),'sample'],env=env,capture_output=True,text=True)
+  raise AssertionError(debug.stderr[-7000:])
+ sample=json.loads(sampled.stdout);assert sample['voice']['pid']==42 and sample['voice']['start_ticks']==777
+ assert sample['voice']['cpu_ticks']==0 and sample['voice']['rss_kb'] is None
  assert sample['wifi_signal_dbm']==-47 and sample['wifi_carrier']==1 and sample['default_route']
  assert sample['native_listener']==1 and sample['rx_drops']==2
  assert not sample['pulse_query'] and 'pcm' not in sample
+ assert sample['alsa_capture_hw_ptr'] is None and sample['disk_free_kb'] is None
+ assert len(sample)<=64
+ write('proc/42/status','VmRSS: 2048 kB\nThreads: 3\n')
+ write('proc/42/fd/0','');write('proc/42/fd/1','')
+ write('proc/asound/card0/pcm2c/sub0/status','state: RUNNING\nhw_ptr: 1024\nappl_ptr: 1536\n')
+ detailed=json.loads(run('sample').stdout)
+ assert detailed['voice']['rss_kb']==2048 and detailed['voice']['threads']==3 and detailed['voice']['fd_count']==2
+ assert detailed['alsa_capture_hw_ptr']==1024 and detailed['alsa_capture_app_ptr']==1536
+
  def start():
-  latest=root/'data/intercom-diagnostics/latest.json'
+  latest=root/'tmp/intercom-diagnostics/latest.json'
   previous_stamp=latest.stat().st_mtime_ns if latest.exists() else None
   p=subprocess.Popen(['/bin/sh',str(collector),'run'],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
   deadline=time.monotonic()+5
@@ -96,6 +109,16 @@ with tempfile.TemporaryDirectory(prefix='intercom-tracking-fixture.',dir='/tmp')
  marked=run('mark-reboot');assert marked.returncode==0,marked.stderr
  assert (root/'data/intercom-diagnostics/events.jsonl.1').exists()
  assert json.loads(journal.read_text())['event']=='software_reboot_requested'
+ # Failed journal sequencing is reported from RAM, even without a health snapshot.
+ (root/'data/intercom-diagnostics/sequence.new').mkdir()
+ failed=run('mark-reboot');assert failed.returncode!=0
+ assert (root/'tmp/intercom-diagnostics/last_fault').read_text().strip()=='SEQUENCE_WRITE_FAILED'
+ (root/'tmp/intercom-diagnostics/latest.json').unlink()
+ missing=json.loads(run('export','none','0').stdout)
+ assert missing['sample']['sample_missing'] and missing['sample']['collector_fault_count']>=1
+ assert missing['sample']['collector_fault_code']=='SEQUENCE_WRITE_FAILED'
+ missing.update(collector='installed',observed_uptime_ms=123450)
+ assert subject.parse_observation(json.dumps(missing).encode(),None)['sample']['sample_missing']
  # Unknown roots and untrusted symlink outputs never pass the helper's boundary.
  denied=subprocess.run(['/bin/sh',str(collector),'sample'],env=env|{'INTERCOM_DIAGNOSTICS_ROOT':'/tmp'},capture_output=True)
  assert denied.returncode==78

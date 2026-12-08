@@ -29,12 +29,30 @@ case "$boot" in ''|*[!0-9a-f-]*) exit 1;; esac
 [ "${#boot}" = 36 ] || exit 1
 uptime_ms() { awk '{printf "%.0f", $1*1000}' "$PROC/uptime"; }
 number() { if [ -r "$1" ] && [ ! -L "$1" ]; then awk 'NR==1 && $1~/^[0-9]+$/ {print $1;ok=1;exit} END{if(!ok)print "null"}' "$1"; else echo null; fi; }
+record_fault() {
+    case "$1" in SAMPLE_FAILED|JOURNAL_WRITE_FAILED|SEQUENCE_WRITE_FAILED|ROTATION_FAILED|LATEST_WRITE_FAILED|BOOT_WRITE_FAILED) :;; *) return 1;; esac
+    count=$(number "$VOLATILE/fault_count"); [ "$count" != null ] || count=0
+    printf '%s\n' "$((count+1))" > "$VOLATILE/fault_count.new.$$" && mv -f "$VOLATILE/fault_count.new.$$" "$VOLATILE/fault_count"
+    printf '%s\n' "$1" > "$VOLATILE/last_fault.new.$$" && mv -f "$VOLATILE/last_fault.new.$$" "$VOLATILE/last_fault"
+}
+last_fault() {
+    code=$(cat "$VOLATILE/last_fault" 2>/dev/null || true)
+    case "$code" in SAMPLE_FAILED|JOURNAL_WRITE_FAILED|SEQUENCE_WRITE_FAILED|ROTATION_FAILED|LATEST_WRITE_FAILED|BOOT_WRITE_FAILED) printf '%s' "$code";; *) printf 'NONE';; esac
+}
+alsa_pointer() { [ -r "$1" ] || { echo null; return; }; awk -v key="$2:" '$1==key && $2~/^[0-9]+$/ {print $2;ok=1;exit} END{if(!ok)print "null"}' "$1" 2>/dev/null; }
+
 process() {
     if [ -n "$ROOT" ]; then p=$(cat "$ROOT/pids/$1" 2>/dev/null || true); else p=$(pidof "$1" 2>/dev/null | awk '{print $1}'); fi
     case "$p" in ''|*[!0-9]*) printf '{"pid":0,"start_ticks":0}'; return;; esac
     [ -r "$PROC/$p/stat" ] || { printf '{"pid":0,"start_ticks":0}'; return; }
     ticks=$(awk '{print $22}' "$PROC/$p/stat")
-    jq -cn --argjson pid "$p" --argjson start "${ticks:-0}" '{pid:$pid,start_ticks:$start}'
+    cpu=$(awk '{printf "%.0f",$14+$15}' "$PROC/$p/stat")
+    rss=$(awk '/^VmRSS:/ {print $2;ok=1}END{if(!ok)print "null"}' "$PROC/$p/status" 2>/dev/null)
+    threads=$(awk '/^Threads:/ {print $2;ok=1}END{if(!ok)print "null"}' "$PROC/$p/status" 2>/dev/null)
+    fds=null; [ ! -d "$PROC/$p/fd" ] || fds=$(ls -1 "$PROC/$p/fd" 2>/dev/null | wc -l | tr -d ' ')
+    jq -cn --argjson pid "$p" --argjson start "${ticks:-0}" --argjson cpu "$cpu" \
+       --argjson rss "${rss:-null}" --argjson threads "${threads:-null}" --argjson fds "${fds:-null}" \
+       '{pid:$pid,start_ticks:$start,cpu_ticks:$cpu,rss_kb:$rss,threads:$threads,fd_count:$fds}'
 }
 bounded_pactl() {
     # Small control query only; never inspect media, stream properties or user names.
@@ -51,6 +69,12 @@ sample() {
     voice=$(process linux-voice-assistant-cpp)
     pulse=$(process pulseaudio)
     netmonitor=$(process netmonitor)
+    free_disk=null
+    if [ -z "$ROOT" ]; then free_disk=$(df -Pk "$STATE" | awk 'END{print $4}'); fi
+    cap_hw=$(alsa_pointer "$PROC/asound/card0/pcm2c/sub0/status" hw_ptr)
+    cap_app=$(alsa_pointer "$PROC/asound/card0/pcm2c/sub0/status" appl_ptr)
+    out_hw=$(alsa_pointer "$PROC/asound/card0/pcm1p/sub0/status" hw_ptr)
+    out_app=$(alsa_pointer "$PROC/asound/card0/pcm1p/sub0/status" appl_ptr)
     carrier=$(number "$SYS/class/net/wlan0/carrier")
     rx=$(number "$SYS/class/net/wlan0/statistics/rx_bytes")
     tx=$(number "$SYS/class/net/wlan0/statistics/tx_bytes")
@@ -117,7 +141,9 @@ sample() {
         audio_reboots=$(grep -c 'pulseaudio died, rebooting' "$ROOT/data/intercom-m56-install/monitor.log" || true)
         voice_restarts=$(grep -c 'voice-assistant not running, restarting' "$ROOT/data/intercom-m56-install/monitor.log" || true)
     fi
-    jq -cn --arg address "$address" --arg gateway "$gateway" --arg dsink "$default_sink" --arg dsource "$default_source" --argjson monitor "$default_source_monitor" --argjson oom "$kernel_oom" --argjson faults_kernel "$kernel_faults" --argjson audio_reboots "$audio_reboots" --argjson voice_restarts "$voice_restarts" --arg boot "$boot" --argjson up "$(uptime_ms)" --argjson voice "$voice" --argjson pulse "$pulse" --argjson netmonitor "$netmonitor" \
+    jq -cn --argjson disk "$free_disk" --argjson cap_hw "$cap_hw" --argjson cap_app "$cap_app" \
+        --argjson out_hw "$out_hw" --argjson out_app "$out_app" --argjson io_faults "$(number "$VOLATILE/fault_count")" \
+        --arg io_code "$(last_fault)" --arg address "$address" --arg gateway "$gateway" --arg dsink "$default_sink" --arg dsource "$default_source" --argjson monitor "$default_source_monitor" --argjson oom "$kernel_oom" --argjson faults_kernel "$kernel_faults" --argjson audio_reboots "$audio_reboots" --argjson voice_restarts "$voice_restarts" --arg boot "$boot" --argjson up "$(uptime_ms)" --argjson voice "$voice" --argjson pulse "$pulse" --argjson netmonitor "$netmonitor" \
         --argjson carrier "$carrier" --argjson signal "$signal" --argjson rx "$rx" --argjson tx "$tx" \
         --argjson rxerr "$rx_errors" --argjson txerr "$tx_errors" --argjson rxdrop "$rx_drops" --argjson txdrop "$tx_drops" \
         --argjson route "$route" --argjson ip "$ip" --argjson listener "${listener:-0}" --argjson connections "${native_connections:-0}" \
@@ -125,7 +151,7 @@ sample() {
         --arg sink "$sink_state" --arg source "$source_state" --arg capture "$capture_state" --arg playback "$playback_state" \
         --argjson smute "$sink_mute" --argjson cmute "$source_mute" --argjson svolume "${sink_percent:-null}" --argjson cvolume "${source_percent:-null}" \
         --argjson pulse_query "$pulse_query" --argjson faults "$app_faults" \
-        '{ipv4_address:$address,default_gateway:$gateway,default_sink:$dsink,default_source:$dsource,default_source_is_monitor:$monitor,
+        '{disk_free_kb:$disk,alsa_capture_hw_ptr:$cap_hw,alsa_capture_app_ptr:$cap_app,alsa_playback_hw_ptr:$out_hw,alsa_playback_app_ptr:$out_app,collector_fault_count:$io_faults,collector_fault_code:$io_code,ipv4_address:$address,default_gateway:$gateway,default_sink:$dsink,default_source:$dsource,default_source_is_monitor:$monitor,
           kernel_oom_lines:$oom,kernel_fault_lines:$faults_kernel,monitor_audio_reboots:$audio_reboots,monitor_voice_restarts:$voice_restarts,
           boot_id:$boot,uptime_ms:$up,voice:$voice,pulse:$pulse,netmonitor:$netmonitor,wifi_carrier:$carrier,wifi_signal_dbm:$signal,
           rx_bytes:$rx,tx_bytes:$tx,rx_errors:$rxerr,tx_errors:$txerr,rx_drops:$rxdrop,tx_drops:$txdrop,
@@ -170,28 +196,40 @@ event() {
     seq=$(current_sequence) || { unlock_writer; return 1; }
     case "$seq" in ''|*[!0-9]*) unlock_writer; return 1;; esac
     seq=$((seq+1)); [ ! -L "$STATE/sequence.new" ] || { unlock_writer; return 1; }
-    printf '%s\n' "$seq" > "$STATE/sequence.new"; mv -f "$STATE/sequence.new" "$STATE/sequence"
+    if ! printf '%s\n' "$seq" > "$STATE/sequence.new" || ! mv -f "$STATE/sequence.new" "$STATE/sequence"; then
+        record_fault SEQUENCE_WRITE_FAILED || true; unlock_writer; return 1
+    fi
     dest=$STATE/events.jsonl
     for f in "$dest" "$dest".[1-7]; do [ ! -e "$f" ] && [ ! -L "$f" ] || regular "$f" || { unlock_writer; return 1; }; done
     if [ -f "$dest" ] && [ "$(wc -c < "$dest")" -ge "$MAX_BYTES" ]; then
         n=$BACKUPS
-        while [ "$n" -gt 1 ]; do prev=$((n-1)); [ ! -f "$dest.$prev" ] || mv -f "$dest.$prev" "$dest.$n"; n=$prev; done
-        mv -f "$dest" "$dest.1"
+        while [ "$n" -gt 1 ]; do prev=$((n-1)); if [ -f "$dest.$prev" ] && ! mv -f "$dest.$prev" "$dest.$n"; then record_fault ROTATION_FAILED || true; unlock_writer; return 1; fi; n=$prev; done
+        mv -f "$dest" "$dest.1" || { record_fault ROTATION_FAILED || true; unlock_writer; return 1; }
     fi
     # Device UTC is evidence only. HA adds a trustworthy receive time and boot/uptime mapping.
     row=$(jq -cn --arg utc "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" --arg boot "$boot" --arg event "$kind" \
         --argjson seq "$seq" --argjson up "$(uptime_ms)" --argjson data "$detail" \
         '{schema:1,source:"speaker",device_utc:$utc,device_utc_trusted:false,boot_id:$boot,sequence:$seq,uptime_ms:$up,event:$event,data:$data}') || { unlock_writer; return 1; }
     [ "${#row}" -lt 4096 ] || { unlock_writer; return 1; }
-    printf '%s\n' "$row" >> "$dest"
-    if [ "$kind" = boot ]; then printf '%s\n' "$row" > "$STATE/boot.json.new"; mv -f "$STATE/boot.json.new" "$STATE/boot.json"; fi
+    printf '%s\n' "$row" >> "$dest" || { record_fault JOURNAL_WRITE_FAILED || true; unlock_writer; return 1; }
+    if [ "$kind" = boot ]; then
+        if ! printf '%s\n' "$row" > "$STATE/boot.json.new" || ! mv -f "$STATE/boot.json.new" "$STATE/boot.json"; then
+            record_fault BOOT_WRITE_FAILED || true; unlock_writer; return 1
+        fi
+    fi
     unlock_writer
 }
 export_records() {
     since_boot=${1:-none}; since_seq=${2:-0}
     case "$since_boot" in none) :;; *[!0-9a-f-]*|'') exit 1;; esac
     case "$since_seq" in ''|*[!0-9]*) exit 1;; esac
-    regular "$STATE/latest.json" || exit 1
+    if ! regular "$VOLATILE/latest.json"; then
+        jq -cn --arg boot "$boot" --argjson up "$(uptime_ms)" --argjson seq "$since_seq" \
+           --argjson faults "$(number "$VOLATILE/fault_count")" --arg code "$(last_fault)" \
+           '{schema:1,sample:{boot_id:$boot,uptime_ms:$up,sample_missing:true,collector_fault_count:$faults,collector_fault_code:$code},
+             boot:null,events:[],more:false,gap:false,cursor:{boot_id:$boot,sequence:$seq}}'
+        return
+    fi
     # Bounded ordered catch-up pages, including events from older retained boots.
     lock_writer || exit 1
     files=''
@@ -205,7 +243,7 @@ export_records() {
     if [ "$since_seq" -gt "$current_seq" ]; then since_seq=0; reset=true; fi
     # Fixed paths have no spaces. At most 13 records are retained in the scratch page.
     jq -Rrc --argjson seq "$since_seq" 'fromjson? | select(.schema==1 and .sequence>$seq)' $files | head -n 13 > "$VOLATILE/export.page"
-    jq -cs --argjson seq "$since_seq" --argjson reset "$reset" --slurpfile latest "$STATE/latest.json" \
+    jq -cs --argjson seq "$since_seq" --argjson reset "$reset" --slurpfile latest "$VOLATILE/latest.json" \
        --slurpfile boot_record "$STATE/boot.json" '
        . as $page | {schema:1,sample:$latest[0],boot:$boot_record[0],events:$page[:12],more:($page|length>12),
         reset:$reset,gap:($reset or (($page[0].sequence // ($seq+1))>($seq+1))),
@@ -216,16 +254,21 @@ run() {
     old=null
     if regular "$STATE/boot.json"; then old=$(jq -r '.boot_id // "null"' "$STATE/boot.json"); fi
     if [ "$old" != "$boot" ]; then
-        event boot "$(jq -cn --arg previous "$old" '{previous_boot_id:$previous,cause:"unknown"}')" || exit 1
+        app_sha=unknown; init_sha=unknown
+        if regular "$ROOT/usr/bin/linux-voice-assistant-cpp"; then app_sha=$(sha256sum "$ROOT/usr/bin/linux-voice-assistant-cpp" | cut -c1-64); fi
+        if regular "$ROOT/etc/init.d/S99ha-speaker"; then init_sha=$(sha256sum "$ROOT/etc/init.d/S99ha-speaker" | cut -c1-64); fi
+        event boot "$(jq -cn --arg previous "$old" --arg app "$app_sha" --arg init "$init_sha" '{previous_boot_id:$previous,cause:"unknown",application_sha256:$app,init_sha256:$init}')" || exit 1
     fi
     event collector_started '{}' || exit 1
     trap 'event collector_stopped "{}" || true; exit 0' INT TERM HUP
     previous=''; ticks=0
     while :; do
-        current=$(sample) || { sleep 5; continue; }
-        [ ! -L "$STATE/latest.json" ] && [ ! -L "$STATE/latest.json.new" ] || exit 1
-        printf '%s\n' "$current" > "$STATE/latest.json.new"; mv -f "$STATE/latest.json.new" "$STATE/latest.json"
-        signature=$(printf '%s\n' "$current" | jq -c 'del(.uptime_ms,.rx_bytes,.tx_bytes,.memory_available_kb,.load_1m,.wifi_signal_dbm)')
+        current=$(sample) || { record_fault SAMPLE_FAILED || true; sleep 5; continue; }
+        [ ! -L "$VOLATILE/latest.json" ] && [ ! -L "$VOLATILE/latest.json.new" ] || exit 1
+        if ! printf '%s\n' "$current" > "$VOLATILE/latest.json.new" || ! mv -f "$VOLATILE/latest.json.new" "$VOLATILE/latest.json"; then
+            record_fault LATEST_WRITE_FAILED || true; sleep 5; continue
+        fi
+        signature=$(printf '%s\n' "$current" | jq -c 'del(.uptime_ms,.rx_bytes,.tx_bytes,.memory_available_kb,.load_1m,.wifi_signal_dbm,.disk_free_kb,.alsa_capture_hw_ptr,.alsa_capture_app_ptr,.alsa_playback_hw_ptr,.alsa_playback_app_ptr,.voice.cpu_ticks,.voice.rss_kb,.voice.threads,.voice.fd_count,.pulse.cpu_ticks,.pulse.rss_kb,.pulse.threads,.pulse.fd_count,.netmonitor.cpu_ticks,.netmonitor.rss_kb,.netmonitor.threads,.netmonitor.fd_count)')
         if [ "$signature" != "$previous" ]; then event transition "$current" || true
         elif [ "$ticks" -ge 12 ]; then event heartbeat "$current" || true; ticks=0; fi
         previous=$signature; ticks=$((ticks+1))
@@ -236,6 +279,6 @@ case "${1:-}" in
     sample) sample;;
     run) run;;
     export) export_records "${2:-none}" "${3:-0}";;
-    mark-reboot) event software_reboot_requested '{"code":"OWNER_REQUESTED"}'; sync;;
+    mark-reboot) event software_reboot_requested '{"code":"OWNER_REQUESTED"}' && sync;;
     *) exit 1;;
 esac

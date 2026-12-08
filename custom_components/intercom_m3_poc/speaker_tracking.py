@@ -11,7 +11,7 @@ from .speaker_deployment import _run_fixed, PreflightError
 from .tracking import clean
 
 # This file is public source, copied unchanged into the separate lab kit.
-COLLECTOR_SHA256 = "7ed9fc9d41f20a9d9ca55873c89cd8171df39f046a80f15971ea2c1d362323cb"
+COLLECTOR_SHA256 = "c5fa316374f09ebb4c2bd9dff9cdc50dd188b4353a83489fdcfcf4f3378e9d83"
 BOOT = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 
