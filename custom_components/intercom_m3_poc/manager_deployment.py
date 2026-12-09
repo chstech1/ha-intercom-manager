@@ -20,7 +20,7 @@ from homeassistant.helpers.storage import Store
 
 from .speaker_deployment import (SpeakerTarget, EphemeralCredentials, PreflightError,
     read_only_preflight, read_private_preferences, stage_permanent_package, permanent_action,
-    cleanup_permanent_stage, ApprovedBuild, _validate_target, RAM_SHA256, STOCK_SHA256)
+    cleanup_permanent_stage, ApprovedBuild, _validate_target, LAB_STOCK_RELEASES, RAM_SHA256, STOCK_SHA256)
 
 ACTIONS = {"adopt", "install", "rollback_previous", "restore_stock", "remove"}
 PUBLIC_FILES = {"application", "S99ha-speaker", "bootstrap.sh", "transaction.sh",
@@ -452,11 +452,15 @@ class DeploymentManager:
                 metadata = await read_only_preflight(target, credentials, approved)
                 if metadata.transaction_pending:
                     raise DeploymentError("DEVICE_TRANSACTION_PENDING")
-                mode = "stock" if metadata.prestate.application_sha256 == STOCK_SHA256 else (
-                    "ram" if metadata.prestate.application_mode == "ram" else "permanent")
-                update = {"current_version": metadata.prestate.application_sha256[:8],
+                prestate = metadata.prestate
+                lab_release = LAB_STOCK_RELEASES.get((prestate.application_sha256, prestate.init_sha256))
+                mode = "stock" if lab_release or prestate.application_sha256 == STOCK_SHA256 else (
+                    "ram" if prestate.application_mode == "ram" else "permanent")
+                update = {"current_version": lab_release or prestate.application_sha256[:8],
                           "target_version": None, "mode": mode}
                 if preparing:
+                    if lab_release:
+                        raise DeploymentError("STOCK_FIRMWARE_LAB_ONLY")
                     if operation["action"] == "adopt":
                         await self.hass.async_add_executor_job(self._adoption_check, device_id, metadata)
                     preferences = await read_private_preferences(target, credentials)
@@ -1179,12 +1183,13 @@ class DeploymentManager:
                             await self.hass.async_add_executor_job(active_path.unlink)
                         self.reservations.discard(target.host)
                     operation.update(stage="READY", reason="HA_BOOT_IDLE_VERIFIED" if reserved else "READ_ONLY_PREFLIGHT_COMPLETE", mutation_started=False)
+                    lab_release = LAB_STOCK_RELEASES.get((observed.prestate.application_sha256, observed.prestate.init_sha256))
                     async with self.lock:
                         state = deepcopy(self.state)
                         state["devices"][device_id]["operation"] = operation
                         state["devices"][device_id]["firmware_state"].update(
-                            current_version=observed.prestate.application_sha256[:8],
-                            mode="stock" if observed.prestate.application_sha256 == STOCK_SHA256 else (
+                            current_version=lab_release or observed.prestate.application_sha256[:8],
+                            mode="stock" if lab_release or observed.prestate.application_sha256 == STOCK_SHA256 else (
                                 "ram" if observed.prestate.application_mode == "ram" else "permanent"))
                         state["revision"] += 1
                         await self._save(state)

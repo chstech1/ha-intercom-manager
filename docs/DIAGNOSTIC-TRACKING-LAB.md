@@ -51,6 +51,12 @@ Browser telemetry is best-effort. A closed/unauthenticated frontend, disconnecte
 
 No installation/deployment command has been run as part of preparing this candidate.
 
+## Stock 1.02.06 lab endpoint
+
+The exact ThirdReality 1.02.06 application and startup checksums are recognized for inspection and a temporary lab endpoint. A room for that endpoint uses separate pairing files and the existing HA boot-clock authorization. The temporary application runs from RAM and takes over the stock voice service while it runs. The lab launcher restores the stock service on exit, and a speaker reboot starts the original vendor software. The room stays saved in Home Assistant and becomes unavailable when the lab endpoint stops.
+
+The permanent installer reports `STOCK_FIRMWARE_LAB_ONLY` for this stock build. Persistent support requires a startup and rollback package qualified against 1.02.06.
+
 ## Query a time window / export evidence
 
 Administrator-only authenticated WebSocket command (timestamps must include an offset):

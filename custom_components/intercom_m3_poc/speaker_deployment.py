@@ -21,6 +21,11 @@ SUPPORTED_ABI = "aarch64"
 STOCK_SHA256 = "2117c45183e6b21da92bc4aa8e46a9c58a0fd6d5b8176661dd90042e6e645a88"
 INIT_SHA256 = "4d010c5749a457d45d59bd20524963e360f7499496303b2e102d0a96097091c1"
 RAM_SHA256 = "9919a95b2106a589039a2fca8434b9342075c0a37ee27389f1d04c36eb4363c5"
+LAB_APPLICATION_SHA256 = "46009f0cb4f697087d4bab66e0c7039e68f69a784c5717a105c21e92a77f35cd"
+LAB_STOCK_RELEASES = {
+    ("6c089791b16b26fc6d92d65b9723dca715f986629d645885fb957ea17fb3d28e",
+     "903f3ba201a6e70f71a1e5ce3e605ea0ec510e18449989aeb88f02c0b113f4c2"): "1.02.06",
+}
 CONNECT_SECONDS = 8
 OPERATION_SECONDS = 15
 CLOSE_SECONDS = 1
@@ -54,7 +59,7 @@ else
  executable=$(readlink "/proc/$p/exe")
  case "$executable" in
   /usr/bin/linux-voice-assistant-cpp) printf 'application_mode=system\n';;
-  /tmp/*/linux-voice-assistant-cpp-m56-poc) printf 'application_mode=ram\n';;
+  /tmp/*/linux-voice-assistant-cpp-m56-poc|/tmp/intercom-lab.??????/linux-voice-assistant-cpp) printf 'application_mode=ram\n';;
   *) exit 23;;
  esac
 fi
@@ -209,17 +214,19 @@ def _parse_metadata(data: bytes, target: SpeakerTarget, approved_build=None) -> 
             if any(not re.fullmatch(r"[0-9a-f]{64}", value) for value in (
                     build.application_sha256, build.init_sha256, build.bootstrap_sha256)):
                 raise ValueError
-        extra = tuple(build.application_sha256 for build in builds)
-        baseline = values["stock_sha256"] == STOCK_SHA256 and values["init_sha256"] == INIT_SHA256
+        installed_pair = (values["stock_sha256"], values["init_sha256"])
+        baseline = installed_pair == (STOCK_SHA256, INIT_SHA256) or installed_pair in LAB_STOCK_RELEASES
         candidate = any(values["stock_sha256"] == build.application_sha256
                         and values["init_sha256"] == build.init_sha256
                         and values["bootstrap_sha256"] == build.bootstrap_sha256 for build in builds)
         if not baseline and not candidate:
             raise PreflightError("UNSUPPORTED_BUILD")
         app_sha = values["application_sha256"]
-        if app_sha not in (STOCK_SHA256, RAM_SHA256) + extra:
-            raise PreflightError("UNSUPPORTED_BUILD")
-        if candidate and values["application_mode"] != "ram" and app_sha != values["stock_sha256"]:
+        if values["application_mode"] == "ram":
+            allowed_lab = installed_pair in LAB_STOCK_RELEASES and app_sha == LAB_APPLICATION_SHA256
+            if app_sha != RAM_SHA256 and not allowed_lab and not any(app_sha == build.application_sha256 for build in builds):
+                raise PreflightError("UNSUPPORTED_BUILD")
+        elif app_sha != values["stock_sha256"]:
             raise PreflightError("UNSUPPORTED_BUILD")
         # Linux comm is truncated to 15 bytes for both application variants.
         if values["application_name"] != ("none" if values["application_mode"] == "stopped" else "linux-voice-ass"):

@@ -223,6 +223,7 @@ export class IntercomManagerPanel extends HTMLElement {
   deploymentReason(code) {
     const labels = { PERSISTENT_INSTALL_NOT_AUTHORIZED: "Permanent installation needs exact device approval.",
       PERMANENT_INSTALL_GATE_CLOSED: "Permanent installation is gated pending device approval and recovery verification.",
+      STOCK_FIRMWARE_LAB_ONLY: "This stock firmware supports a temporary lab endpoint. Permanent installation needs a compatible startup and recovery package.",
       EXACT_PHYSICAL_CHECKPOINT_REQUIRED: "This exact speaker installation still needs physical test approval.",
       BOOT_CLOCK_FLOOR_UNRESOLVED: "Secure startup after reboot is not yet ready.",
       MONITOR_ADOPTION_DEVICE_ACCEPTANCE_REQUIRED: "Application restart handling still needs speaker testing.",
