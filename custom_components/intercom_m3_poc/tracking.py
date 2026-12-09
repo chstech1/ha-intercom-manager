@@ -389,6 +389,7 @@ class Tracker:
                     "online" if available is True else "offline" if available is False else "unknown")
                 pool = self.manager.endpoint_pool
                 entry = pool.entries.get(room_id) if pool else None
+                connected = bool(entry and not entry[0].closed and not any(task.done() for task in entry[1]))
                 clock = getattr(entry[0], "clock", None) if entry else None
                 owner = runtime.session.owner
                 levels = {key: meter.summary() for key, meter in getattr(entry[0], "audio_levels", {}).items()} if entry else {}
@@ -398,8 +399,8 @@ class Tracker:
                     self.emit("audio.progress", room_id=room_id, call_id=active_call_id, levels=levels)
                 snapshot = {"state": state, "reachable": available, "runtime_state": related["state"] if related else runtime.state,
                     "code": related["reason"] if related else runtime.reason, "room_muted": status["muted"], "backend": runtime.backend,
-                    "report_age_ms": runtime.report_age_ms(), "connection_present": bool(entry),
-                    "clock_fresh": bool(clock and clock.fresh(runtime.session.clock())),
+                    "report_age_ms": runtime.report_age_ms(), "connection_present": connected,
+                    "clock_fresh": bool(connected and clock and clock.fresh(runtime.session.clock())),
                     "endpoint_code": pool.last_errors.get(room_id, "NONE") if pool else "NO_POOL",
                     "native_health_bits": getattr(entry[0], "status_health", None) if entry else None,
                     "native_status": getattr(entry[0], "status", None) if entry else None,

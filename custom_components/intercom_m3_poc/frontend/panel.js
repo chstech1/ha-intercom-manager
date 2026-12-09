@@ -30,7 +30,7 @@ function reportAttempt(panel, code, silent) {
       !/^[A-Za-z0-9_-]{22}\.[0-9]{1,10}$/.test(panel.attemptTrace || "")) return;
   const elapsed = Math.min(3600000, Math.max(0, Math.round(performance.now() - panel.attemptTraceStart)));
   const message = {type:"intercom_native/browser_attempt", room_id:panel.selectedDeviceId,
-    attempt_id:panel.attemptTrace, code, elapsed_ms:elapsed, frontend_build:"0.5.0b8-tracking-r2",
+    attempt_id:panel.attemptTrace, code, elapsed_ms:elapsed, frontend_build:"0.5.0b8-tracking-r2-home-lab",
     secure_context: Boolean(isSecureContext && location.protocol === "https:"),
     visible:document.visibilityState === "visible", synthetic_silence:Boolean(silent)};
   sendCallDiagnostic(panel._hass?.connection, message, true);
@@ -104,6 +104,21 @@ function safeServerMetrics(value) {
   if(typeof source.room_mic_muted==="boolean")result.room_mic_muted=source.room_mic_muted;
   return result;
 }
+function audioPreference(key, value) {
+  try {
+    if (value === undefined) return localStorage.getItem(`intercom.${key}`);
+    localStorage.setItem(`intercom.${key}`, String(value));
+  } catch { /* The settings still work when browser storage is unavailable. */ }
+}
+function audioLevel(key) {
+  const level = Number(audioPreference(key));
+  return level >= 25 && level <= 300 ? level : 100;
+}
+function levelSlider(id, value, label, help) {
+  return `<div class="sensitivity"><label for="${id}">${label}</label><span id="${id}-value" aria-hidden="true">${value}%</span></div>
+    <input id="${id}" type="range" min="25" max="300" step="5" value="${value}" aria-valuetext="${value} percent" aria-describedby="${id}-help">
+    <small id="${id}-help">${help}</small>`;
+}
 function bounded(promise, ms, reason) { let timer; return Promise.race([promise, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(reason)), ms); })]).finally(() => clearTimeout(timer)); }
 
 class ClockRelation {
@@ -139,7 +154,13 @@ class ClockRelation {
 
 class IntercomM3PocPanel extends HTMLElement {
   constructor() {
-    super(); this.attachShadow({ mode: "open" }); this.browserId = randomId(); this.panelConfig={simulation:true,backend:"simulation"}; this.status = "Ready"; this.softMuted = false; this.callMode="full_duplex"; this.metrics = this.emptyMetrics(); this.rooms=[]; this.selectedDeviceId=""; this.roomLoad="unknown"; this.attempt = 0; this.inflight = false; this.cleaning = false; this.render();
+    super(); this.attachShadow({ mode: "open" }); this.browserId = randomId(); this.panelConfig={simulation:true,backend:"simulation"}; this.status = "Ready"; this.softMuted = false; this.callMode="full_duplex"; this.metrics = this.emptyMetrics(); this.rooms=[]; this.selectedDeviceId=""; this.roomLoad="unknown"; this.attempt = 0; this.inflight = false; this.cleaning = false;
+    this.micSensitivity = audioLevel("micSensitivity");
+    this.roomLevel = audioLevel("roomLevel");
+    this.androidAudio = /Android/i.test(navigator.userAgent) && /Chrome\//i.test(navigator.userAgent);
+    this.androidWebView = this.androidAudio && /Home Assistant\/|; wv\)/i.test(navigator.userAgent);
+    this.phoneAudio = audioPreference("phoneAudio") === "system" ? "system" : "speaker";
+    this.render();
     this.onPageHide = () => this.cleanup("PAGE_HIDDEN", true);
     this.onVisibility = () => { if (document.visibilityState !== "visible") this.cleanup("PAGE_HIDDEN", true); };
   }
@@ -165,7 +186,61 @@ class IntercomM3PocPanel extends HTMLElement {
     const unavailable=this.callId || this.inflight || this.cleaning || this.permissionPending, cannotCall=unavailable||!room||room.available===false||room.busy===true;
     const options=(!room?'<option value="" selected disabled>Choose a room</option>':"")+this.rooms.map((value,index)=>`<option value="${index}" ${value.deviceId===this.selectedDeviceId?"selected":""}>${this.escape(value.name)}</option>`).join("");
     const roomMessage=this.panelConfig.announcement_only?"":!room&&this.roomLoad==="checking"?"Checking rooms…":this.roomLoad==="failed"?"Room status unavailable. Try again.":!room?(this.rooms.length?"Choose an available room.":"No enrolled room available."):"";
-    this.shadowRoot.innerHTML = `<style>[hidden]{display:none!important}:host{display:block;padding:16px;max-width:760px;margin:auto;font:16px system-ui;color:var(--primary-text-color,#222)}article{border:1px solid var(--divider-color,#bbb);border-radius:14px;padding:20px;background:var(--card-background-color,#fff)}h1{font-size:1.5rem;margin-top:0}label{display:block;font-weight:700;margin:12px 0 6px}select,button{font:inherit;min-height:52px;border-radius:9px}select{box-sizing:border-box;width:100%;padding:0 12px}.state{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:16px 0}.state div{padding:10px;border-radius:8px;background:rgba(127,127,127,.1)}.state strong{display:block;font-size:.8rem}.actions{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}.actions button{font-weight:700}#call{background:#1976d2;color:#fff}#mute{background:#f2b705;color:#111}#hang{background:#b00020;color:#fff}button:disabled{opacity:.5}#status{padding:12px;border-left:5px solid #1976d2;background:rgba(25,118,210,.08)}details{margin-top:18px}details button{margin:6px}small{display:block;margin:12px 0;line-height:1.45}pre{white-space:pre-wrap;font-size:.8rem;max-height:20rem;overflow:auto}@media(max-width:520px){.actions,.state{grid-template-columns:1fr}}${this.panelConfig.compact?":host{padding:0}.actions{display:flex;gap:12px}.actions button{flex:1;min-height:72px;font-size:1.4rem}#call{background:#216e39}#hang{order:0}#mute{order:1}#status{border:0;padding:0;background:none}button:focus-visible{outline:3px solid var(--primary-color,#1769aa);outline-offset:3px}":""}</style><article><h1>Intercom Lab</h1><label for="room">Room</label><select id="room" ${unavailable?"disabled":""}>${options}</select>${roomMessage?`<p>${this.escape(roomMessage)}</p>`:""}<label for="mode">Call mode</label><select id="mode" ${unavailable?"disabled":""}><option value="full_duplex" ${this.callMode==="full_duplex"?"selected":""}>Talk and listen</option><option value="speaker_only" ${this.callMode==="speaker_only"?"selected":""}>Speak to room only</option></select><small>Speak to room only sends phone audio to the room and does not transmit the room microphone.</small><div class="state" aria-label="Room and call status"><div><strong>Available</strong>${available}</div><div><strong>Busy</strong>${busy}</div><div><strong>Room microphone</strong>${roomMuted===true?"Muted":roomMuted===false?(this.callId&&this.inflight&&this.metrics.backend==="ACTIVE_FULL"?"On":this.callId&&this.inflight&&this.metrics.backend==="ACTIVE_SPEAKER_ONLY"&&!this.resumeMessage?"Unmuted — not transmitting":"Unmuted — transmission unconfirmed"):"Unknown"}</div><div><strong>Call</strong>${this.escape(this.metrics.backend==="IDLE"&&!this.inflight?"Idle":this.metrics.backend)}</div></div><p id="status" role="status" aria-live="polite">${this.escape(this.status)}</p><div class="actions"><button id="call" ${cannotCall?"disabled":""}>${this.retryOffered?"RETRY CALL":"CALL"}</button><button id="mute" ${this.callId?"":"disabled"}>${this.softMuted?"UNMUTE MY MIC":"MUTE MY MIC"}</button><button id="hang" ${this.callId||this.inflight?"":"disabled"}>HANG UP</button></div>${this.metrics.callMode==="full_duplex"&&((this.metrics.backend==="ACTIVE_SPEAKER_ONLY"&&(this.metrics.server?.room_mic_muted===false||this.resumeMessage))||(this.metrics.backend==="CONNECTING"&&this.resumeMessage))?`<p role="status" aria-live="polite">${this.escape(this.resumeMessage||"Room microphone is unmuted but not transmitting. Automatic recovery is pending or unavailable.")}</p>`:""}<details id="diagnostics" ${detailsOpen?"open":""}><summary>Diagnostics and connection test</summary><p><strong>${simulated?"Simulation":"Real endpoint"}:</strong> ${simulated?"Synthetic endpoint; no physical hardware proof.":"Connected status requires endpoint answer, fresh clock, browser media, endpoint capture, and sink progress."}</p><button id="silent" ${cannotCall?"disabled":""}>TEST connection (silent uplink)</button><button id="speaker" ${!this.callId||!this.speakerOutput()||this.outputAudio?"disabled":""}>Use speaker (test)</button><button id="outputs">Check audio outputs</button><button id="copy">Copy metadata report</button><p><a href="/config/integrations/integration/intercom_m3_poc">Setup and removal</a></p><small>CALL requests microphone permission. Silent testing does not test the phone microphone or physical speech. Hiding the app, losing control, or any media failure ends the call and releases its audio input.</small><pre>${this.escape(JSON.stringify(this.metrics,null,2))}</pre></details></article>`;
+    if (!this.audioSettings) {
+      this.shadowRoot.innerHTML = `<article><div id="call-view"></div>
+        <div id="phone-player-controls" hidden>
+          <button type="button" id="phone-player">Try media player</button>
+          <small id="phone-player-status" role="status"></small>
+        </div>
+        <details id="audio-settings"><summary>Audio settings</summary>
+          ${levelSlider("mic-sensitivity", this.micSensitivity ?? 100, "Phone microphone", "How loud you sound to the room.")}
+          <div id="room-audio-settings">
+            ${levelSlider("room-level", this.roomLevel ?? 100, "Room microphone level", "How loud the room sounds on this phone. The speaker’s mic settings stay the same.")}
+          </div>
+          <div id="phone-audio-settings"><label for="phone-audio">Phone audio</label>
+            <select id="phone-audio" aria-describedby="phone-audio-help"><option value="speaker">Loudspeaker</option><option value="system">System default</option></select>
+            <small id="phone-audio-help">Set before calling. If you hear echo on loudspeaker, try System default.</small>
+          </div>
+        </details><div id="call-diagnostics"></div></article>`;
+      this.audioSettings = this.shadowRoot.querySelector("#audio-settings");
+      this.shadowRoot.querySelector("#phone-player").onclick = () => {
+        if (this.outputAudio) this.restoreOutput("");
+        else this.useAudioElement();
+      };
+      for (const [id, key, node] of [["mic-sensitivity", "micSensitivity", "micGain"], ["room-level", "roomLevel", "roomGain"]]) {
+        const slider = this.shadowRoot.querySelector(`#${id}`);
+        const value = this.shadowRoot.querySelector(`#${id}-value`);
+        slider.oninput = () => {
+          this[key] = slider.valueAsNumber;
+          value.textContent = `${slider.value}%`;
+          slider.setAttribute("aria-valuetext", `${slider.value} percent`);
+          if (this[node]) this[node].gain.setTargetAtTime(this[key] / 100, this.ctx.currentTime, 0.015);
+        };
+        slider.onchange = () => audioPreference(key, this[key]);
+      }
+      const phoneAudio = this.shadowRoot.querySelector("#phone-audio");
+      phoneAudio.value = this.phoneAudio || "speaker";
+      phoneAudio.onchange = () => {
+        this.phoneAudio = phoneAudio.value;
+        audioPreference("phoneAudio", this.phoneAudio);
+      };
+    }
+    this.audioSettings.hidden = Boolean(this.panelConfig.announcement_only);
+    this.shadowRoot.querySelector("#room-audio-settings").hidden = this.callMode !== "full_duplex";
+    this.shadowRoot.querySelector("#phone-audio-settings").hidden = !this.androidAudio || this.callMode !== "full_duplex";
+    this.shadowRoot.querySelector("#phone-audio").disabled = Boolean(unavailable);
+    const playerControls = this.shadowRoot.querySelector("#phone-player-controls");
+    playerControls.hidden = !(this.androidAudio && this.callMode === "full_duplex" && this.mediaWasActive && this.callId && this.inflight);
+    const player = this.shadowRoot.querySelector("#phone-player");
+    player.disabled = Boolean(this.routingPending);
+    const playerLabel = this.routingPending ? "Switching audio…" : this.outputAudio ? "Use original player" : "Try media player";
+    if (player.textContent !== playerLabel) player.textContent = playerLabel;
+    const routeStatus = this.shadowRoot.querySelector("#phone-player-status");
+    const routeMessage = this.routeMessage || "";
+    if (routeStatus.textContent !== routeMessage) routeStatus.textContent = routeMessage;
+    routeStatus.hidden = !routeMessage;
+    this.shadowRoot.querySelector("#call-view").innerHTML = `<style>[hidden]{display:none!important}:host{display:block;padding:16px;max-width:760px;margin:auto;font:16px system-ui;color:var(--primary-text-color,#222)}article{border:1px solid var(--divider-color,#bbb);border-radius:14px;padding:20px;background:var(--card-background-color,#fff)}h1{font-size:1.5rem;margin-top:0}label{display:block;font-weight:700;margin:12px 0 6px}select,button{font:inherit;min-height:52px;border-radius:9px}select{box-sizing:border-box;width:100%;padding:0 12px}.state{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:16px 0}.state div{padding:10px;border-radius:8px;background:rgba(127,127,127,.1)}.state strong{display:block;font-size:.8rem}.actions{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}.actions button{font-weight:700}#call{background:#1976d2;color:#fff}#mute{background:#f2b705;color:#111}#hang{background:#b00020;color:#fff}button:disabled{opacity:.5}#status{padding:12px;border-left:5px solid #1976d2;background:rgba(25,118,210,.08)}details{margin-top:18px}details button{margin:6px}#phone-player-controls{margin-top:12px}#phone-player{padding:0 14px;color:inherit;background:var(--card-background-color,#fff);border:1px solid var(--divider-color,#777)}#audio-settings summary{cursor:pointer;min-height:44px;display:list-item;box-sizing:border-box;padding:11px 0}#audio-settings small{margin:2px 0 12px}.sensitivity{display:flex;justify-content:space-between;align-items:baseline;gap:12px}.sensitivity span{font-variant-numeric:tabular-nums}#audio-settings input[type=range]{display:block;box-sizing:border-box;width:100%;min-height:44px;margin:0;accent-color:var(--primary-color,#1976d2)}#audio-settings :focus-visible{outline:2px solid var(--primary-color,#1976d2);outline-offset:2px}small{display:block;margin:12px 0;line-height:1.45}pre{white-space:pre-wrap;font-size:.8rem;max-height:20rem;overflow:auto}@media(max-width:520px){.actions,.state{grid-template-columns:1fr}}${this.panelConfig.compact?":host{padding:0}.actions{display:flex;gap:12px}.actions button{flex:1;min-height:72px;font-size:1.4rem}#call{background:#216e39}#hang{order:0}#mute{order:1}#status{border:0;padding:0;background:none}button:focus-visible{outline:3px solid var(--primary-color,#1769aa);outline-offset:3px}":""}</style><h1>Intercom Lab</h1><label for="room">Room</label><select id="room" ${unavailable?"disabled":""}>${options}</select>${roomMessage?`<p>${this.escape(roomMessage)}</p>`:""}<label for="mode">Call mode</label><select id="mode" ${unavailable?"disabled":""}><option value="full_duplex" ${this.callMode==="full_duplex"?"selected":""}>Talk and listen</option><option value="speaker_only" ${this.callMode==="speaker_only"?"selected":""}>Speak to room only</option></select><small>Speak to room only sends phone audio to the room and does not transmit the room microphone.</small><div class="state" aria-label="Room and call status"><div><strong>Available</strong>${available}</div><div><strong>Busy</strong>${busy}</div><div><strong>Room microphone</strong>${roomMuted===true?"Muted":roomMuted===false?(this.callId&&this.inflight&&this.metrics.backend==="ACTIVE_FULL"?"On":this.callId&&this.inflight&&this.metrics.backend==="ACTIVE_SPEAKER_ONLY"&&!this.resumeMessage?"Unmuted — not transmitting":"Unmuted — transmission unconfirmed"):"Unknown"}</div><div><strong>Call</strong>${this.escape(this.metrics.backend==="IDLE"&&!this.inflight?"Idle":this.metrics.backend)}</div></div><p id="status" role="status" aria-live="polite">${this.escape(this.status)}</p><div class="actions"><button id="call" ${cannotCall?"disabled":""}>${this.retryOffered?"RETRY CALL":"CALL"}</button><button id="mute" ${this.callId?"":"disabled"}>${this.softMuted?"UNMUTE MY MIC":"MUTE MY MIC"}</button><button id="hang" ${this.callId||this.inflight?"":"disabled"}>HANG UP</button></div>${this.metrics.callMode==="full_duplex"&&((this.metrics.backend==="ACTIVE_SPEAKER_ONLY"&&(this.metrics.server?.room_mic_muted===false||this.resumeMessage))||(this.metrics.backend==="CONNECTING"&&this.resumeMessage))?`<p role="status" aria-live="polite">${this.escape(this.resumeMessage||"Room microphone is unmuted but not transmitting. Automatic recovery is pending or unavailable.")}</p>`:""}`;
+    this.shadowRoot.querySelector("#call-diagnostics").innerHTML = `<details id="diagnostics" ${detailsOpen?"open":""}><summary>Diagnostics and connection test</summary><p><strong>${simulated?"Simulation":"Real endpoint"}:</strong> ${simulated?"Synthetic endpoint; no physical hardware proof.":"Connected status requires endpoint answer, fresh clock, browser media, endpoint capture, and sink progress."}</p><button id="silent" ${cannotCall?"disabled":""}>TEST connection (silent uplink)</button><button id="speaker" ${!this.callId||!this.speakerOutput()||this.outputAudio?"disabled":""}>Use speaker (test)</button><button id="outputs">Check audio outputs</button><button id="copy">Copy metadata report</button><p><a href="/config/integrations/integration/intercom_m3_poc">Setup and removal</a></p><small>CALL requests microphone permission. Silent testing does not test the phone microphone or physical speech. Hiding the app, losing control, or any media failure ends the call and releases its audio input.</small><pre>${this.escape(JSON.stringify(this.metrics,null,2))}</pre></details>`;
     if(this.panelConfig.announcement_only){
       for(const selector of ["#room","label[for=room]","#mode","label[for=mode]","#call","#silent","#speaker"])this.shadowRoot.querySelector(selector).hidden=true;
       this.shadowRoot.querySelector("h1").textContent="Live announcement microphone";
@@ -173,7 +248,7 @@ class IntercomM3PocPanel extends HTMLElement {
       this.shadowRoot.querySelector(".state").innerHTML=`<div><strong>Source</strong>Foreground browser microphone</div><div><strong>Delivery</strong>${this.escape(this.metrics.backend)}</div>`;
     }
     if(this.panelConfig.compact){
-      for(const selector of ["#room","label[for=room]","#mode","label[for=mode]","small",".state","#diagnostics"])this.shadowRoot.querySelector(selector).hidden=true;
+      for(const selector of ["#room","label[for=room]","#mode","label[for=mode]","#call-view small",".state","#diagnostics"])this.shadowRoot.querySelector(selector).hidden=true;
       this.shadowRoot.querySelector("h1").textContent=this.panelConfig.title||room?.name||"Intercom";
       const calling=Boolean(this.callId||this.inflight||this.cleaning);
       const call=this.shadowRoot.querySelector("#call"),hang=this.shadowRoot.querySelector("#hang"),mute=this.shadowRoot.querySelector("#mute");
@@ -191,10 +266,76 @@ class IntercomM3PocPanel extends HTMLElement {
   escape(value) { return String(value).replace(/[&<>]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c])); }
   fail(reason) { this.status = reason; this.render(); }
   assertAttempt(attempt) { if (attempt !== this.attempt || !this.inflight) throw new Error("CALL_ABORTED"); }
+  async requestMicrophone(attempt, audio) {
+    const permission = navigator.mediaDevices.getUserMedia({ audio, video: false });
+    this.permissionPending = true;
+    permission.then(stream => {
+      if (attempt !== this.attempt || !this.inflight) stream.getTracks().forEach(track => track.stop());
+    }, () => {}).finally(() => {
+      this.permissionPending = false;
+      if (!this.inflight) this.render();
+    });
+    const stream = await bounded(permission, 15000, "MICROPHONE_TIMEOUT");
+    this.assertAttempt(attempt);
+    this.stream = stream;
+  }
+  async openMicrophone(attempt) {
+    const audio = { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+    const loudspeaker = this.androidAudio && this.phoneAudio !== "system" && this.callMode === "full_duplex";
+    const routeError = error => ["AbortError", "NotFoundError", "NotReadableError", "OverconstrainedError"].includes(error?.name);
+    const openMediaAudio = async () => {
+      await this.requestMicrophone(attempt, { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false });
+      this.assertAttempt(attempt);
+      this.metrics.outputRoute = "android_media_audio_requested";
+    };
+    // Open the first input without processing in WebView. A successful
+    // Speakerphone device request can still leave its playout on the earpiece.
+    if (loudspeaker && this.androidWebView) {
+      try { return await openMediaAudio(); }
+      catch (error) {
+        this.assertAttempt(attempt);
+        if (!routeError(error)) throw error;
+        await this.requestMicrophone(attempt, audio);
+        this.assertAttempt(attempt);
+        this.metrics.outputRoute = "android_system_fallback";
+        return;
+      }
+    }
+
+    await this.requestMicrophone(attempt, audio);
+    this.assertAttempt(attempt);
+    if (!loudspeaker) return;
+    // Chromium on Android can expose a paired loudspeaker route as an input.
+    const devices = await bounded(navigator.mediaDevices.enumerateDevices?.() ?? [], 1500, "DEVICE_LIST_TIMEOUT").catch(() => []);
+    this.assertAttempt(attempt);
+    const speaker = devices.find(device => device.kind === "audioinput" && device.deviceId && device.deviceId !== "default" && /^speakerphone$/i.test(device.label.trim()));
+    this.stream.getTracks().forEach(track => track.stop());
+    this.stream = null;
+    if (speaker) {
+      try {
+        await this.requestMicrophone(attempt, { ...audio, deviceId: { exact: speaker.deviceId } });
+        this.assertAttempt(attempt);
+        this.metrics.outputRoute = "android_speakerphone_requested";
+        return;
+      } catch (error) {
+        this.assertAttempt(attempt);
+        if (!routeError(error)) throw error;
+      }
+    }
+    try { await openMediaAudio(); }
+    catch (error) {
+      this.assertAttempt(attempt);
+      if (!routeError(error)) throw error;
+      await this.requestMicrophone(attempt, audio);
+      this.assertAttempt(attempt);
+      this.metrics.outputRoute = "android_system_fallback";
+    }
+  }
   async call(silent=false, announcement=null) {
     if (this.callId || this.inflight || this.cleaning || this.permissionPending) return;
     this.attemptTraceStart = performance.now();
     this.attemptTrace = `${this.browserId}.${this.attemptTraceSequence = (this.attemptTraceSequence || 0) + 1}`;
+    const trace = this.attemptTrace;
     reportAttempt(this, "ATTEMPT", silent);
     const reject = (code, message) => { reportAttempt(this, code, silent); return this.fail(message); };
     if (!isSecureContext || location.protocol !== "https:") return reject("SECURE_HTTPS_REQUIRED", "Secure HTTPS ingress is required for audio testing.");
@@ -203,7 +344,7 @@ class IntercomM3PocPanel extends HTMLElement {
     if (!globalThis.AudioContext || !globalThis.AudioWorkletNode || (!silent&&!navigator.mediaDevices?.getUserMedia)) return reject("AUDIO_UNSUPPORTED", "This browser cannot provide the required audio path.");
     const device=announcement?{available:null,busy:null}:this.rooms.find(value=>value.deviceId===this.selectedDeviceId);if(!device)return reject("NO_ROOM", "Select an enrolled room.");if(device.available===false||device.busy===true)return reject("ROOM_UNAVAILABLE", "Room is offline or busy.");
     if(announcement)this.callMode="speaker_only";
-    const attempt = ++this.attempt; this.retryOffered=false; this.inflight = true; this.roomRequest=Symbol();this.softMuted=false; this.captureEpoch=null; this.metrics=this.emptyMetrics();this.metrics.callerInput=silent?"synthetic_silence":"microphone";this.metrics.admissionAvailable=device.available;this.metrics.admissionBusy=device.busy; this.resumeMessage="";this.mediaStarted=0; this.outputDevices=[]; this.lastCapture=0; this.lastPlayed=0; this.lastOutputProgress=0; this.mediaWasActive=false; this.lastActiveMode=null; this.fullModeStarted=0; this.status = silent?"Starting connection test with synthetic silence — microphone not tested":"Requesting microphone permission…"; this.render();
+    const attempt = ++this.attempt; this.retryOffered=false; this.inflight = true; this.roomRequest=Symbol();this.softMuted=false; this.captureEpoch=null; this.routeMessage=""; this.metrics=this.emptyMetrics();this.metrics.callerInput=silent?"synthetic_silence":"microphone";this.metrics.admissionAvailable=device.available;this.metrics.admissionBusy=device.busy; this.resumeMessage="";this.mediaStarted=0; this.outputDevices=[]; this.lastCapture=0; this.lastPlayed=0; this.lastOutputProgress=0; this.mediaWasActive=false; this.lastActiveMode=null; this.fullModeStarted=0; this.status = silent?"Starting connection test with synthetic silence — microphone not tested":"Requesting microphone permission…"; this.render();
     this.controlLost = () => this.cleanup("Home Assistant control connection lost.", false);
     this._hass.connection.addEventListener?.("disconnected", this.controlLost);
     try {
@@ -211,12 +352,10 @@ class IntercomM3PocPanel extends HTMLElement {
       await bounded(this.ctx.resume(), 3000, "AUDIO_CONTEXT_TIMEOUT"); this.assertAttempt(attempt);
       if(!silent){
         reportAttempt(this, "MICROPHONE_REQUESTED", silent);
-        const rawPermission = navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: false });
-        this.permissionPromise = rawPermission; this.permissionPending=true; rawPermission.then(stream => { if(attempt!==this.attempt||!this.inflight)stream.getTracks().forEach(track=>track.stop()); },()=>{}).finally(()=>{this.permissionPending=false;if(!this.inflight)this.render();});
-        const stream = await bounded(rawPermission, 15000, "MICROPHONE_TIMEOUT");
-        if (attempt !== this.attempt || !this.inflight) throw new Error("CALL_ABORTED");
+        await this.openMicrophone(attempt);
+        this.assertAttempt(attempt);
         reportAttempt(this, "MICROPHONE_GRANTED", silent);
-        this.permissionPromise=null; this.permissionPending=false; this.stream = stream; this.stream.getTracks().forEach(track => track.addEventListener("ended", () => this.cleanup("Microphone stopped.", true), { once: true }));
+        this.stream.getTracks().forEach(track => track.addEventListener("ended", () => this.cleanup("Microphone stopped.", true), { once: true }));
       }
       if (document.visibilityState !== "visible") throw new Error("PAGE_HIDDEN");
       await bounded(this.ctx.audioWorklet.addModule("/intercom_m3_poc/worklet.js?v=0.4.10-r3"), 5000, "WORKLET_LOAD_TIMEOUT"); this.assertAttempt(attempt);
@@ -225,10 +364,20 @@ class IntercomM3PocPanel extends HTMLElement {
       this.node.addEventListener("processorerror", () => this.cleanup("Audio processing failed.", true), { once: true });
       this.ctx.addEventListener("statechange", () => { if (this.inflight && this.ctx?.state !== "running") this.cleanup("Audio context stopped.", true); });
       if(silent){if(!this.ctx.createConstantSource)throw new Error("SILENT_INPUT_UNSUPPORTED");this.silenceSource=this.ctx.createConstantSource();this.silenceSource.offset.value=0;this.source=this.silenceSource;this.source.connect(this.node);this.source.start();}
-      else {this.source = this.ctx.createMediaStreamSource(this.stream);this.source.connect(this.node);}
-      this.node.connect(this.ctx.destination); const callNode=this.node;
+      else {
+        this.source = this.ctx.createMediaStreamSource(this.stream);
+        this.micGain = this.ctx.createGain();
+        this.micGain.gain.value = (this.micSensitivity ?? 100) / 100;
+        this.source.connect(this.micGain);
+        this.micGain.connect(this.node);
+      }
+      this.roomGain = this.ctx.createGain();
+      this.roomGain.gain.value = (this.roomLevel ?? 100) / 100;
+      this.node.connect(this.roomGain);
+      this.roomGain.connect(this.ctx.destination);
+      const callNode=this.node;
       callNode.port.onmessage = event => { if(attempt===this.attempt && this.inflight && this.node===callNode) this.onWorklet(event.data); };
-      const request=announcement?{...announcement,type:"intercom_native/start_announcement",source:{kind:"live",browser_instance_id:this.browserId}}:{type:"intercom_native/start",device_id:device.deviceId,browser_instance_id:this.browserId,mode:this.callMode,attempt_id:this.attemptTrace};
+      const request=announcement?{...announcement,type:"intercom_native/start_announcement",source:{kind:"live",browser_instance_id:this.browserId}}:{type:"intercom_native/start",device_id:device.deviceId,browser_instance_id:this.browserId,mode:this.callMode,attempt_id:trace};
       const rawStart=this._hass.connection.sendMessagePromise(request); this.pendingStart=rawStart; rawStart.then(started=>{if(started.call_id&&(attempt!==this.attempt||!this.inflight))this._hass?.connection?.sendMessagePromise({type:"intercom_native/stop",call_id:started.call_id,owner_generation:started.owner_generation}).catch(()=>{});},()=>{}).finally(()=>{if(this.pendingStart===rawStart)this.pendingStart=null;});
       const started = await bounded(rawStart, 5000, "CONTROL_TIMEOUT"); this.assertAttempt(attempt); this.pendingStart=null;
       if(announcement)this.dispatchEvent(new CustomEvent("announcement-result",{detail:started}));
@@ -248,9 +397,10 @@ class IntercomM3PocPanel extends HTMLElement {
       const code = error?.name === "NotAllowedError" ? "MICROPHONE_DENIED" :
         ["NotFoundError","NotReadableError"].includes(error?.name) ? "MICROPHONE_UNAVAILABLE" :
         codes.has(error?.message) ? error.message : "ERROR";
-      reportAttempt(this, code, silent);
+      if (this.attemptTrace === trace) reportAttempt(this, code, silent);
+      if (attempt !== this.attempt || !this.inflight) return;
       const failures={MICROPHONE_TIMEOUT:"Microphone did not start. Check permission and try again.",ENDPOINT_UNAVAILABLE:"Room is offline or busy.",CONTROL_TIMEOUT:"Home Assistant did not respond.",MEDIA_SETUP_TIMEOUT:"Media connection did not start.",SUBSCRIBE_TIMEOUT:"Call status did not start."};
-      const denied = error?.name === "NotAllowedError" ? "Microphone permission was denied. Allow it in iPhone/Home Assistant settings, then use CALL again." : failures[error?.message]||`Call unavailable: ${error?.message || "UNKNOWN_ERROR"}`;
+      const denied = error?.name === "NotAllowedError" ? "Microphone permission was denied. Allow it in your browser or Home Assistant app settings, then use CALL again." : failures[error?.message]||`Call unavailable: ${error?.message || "UNKNOWN_ERROR"}`;
       await this.cleanup(denied, true);
     }
   }
@@ -394,7 +544,10 @@ class IntercomM3PocPanel extends HTMLElement {
     }
     if(this.inflight&&!this.mediaWasActive&&elapsed>10000){this.cleanup("Media setup timed out.",true);return;}
     const output=this.outputReady();
-    if(this.outputAudio&&!output&&now-this.outputSwitchStarted>2000){this.cleanup("Speaker output stopped.",true);return;}
+    if (this.outputAudio && !this.routingPending && !output && now - this.outputSwitchStarted > 2000) {
+      this.restoreOutput("The media player stopped. Switched back to the original player.");
+      return;
+    }
     const target=this.metrics.simulation?"simulated endpoint":"authenticated room endpoint";
     const inputLabel=this.metrics.callerInput==="synthetic_silence"?" — synthetic silence uplink; microphone not tested":"";
     this.status=capture&&(speakerOnly?localOutput:playback)&&backend&&this.metrics.clockFresh&&output ? (speakerOnly?`CONNECTED to ${target} — one-way audio to room; room microphone not transmitted${roomMuted?" (room microphone muted)":""}${inputLabel}`:`CONNECTED to ${target} — bidirectional media progressing${inputLabel}`) : (this.routingPending ? "Selecting speaker output…" : `Connecting ${target} media…${inputLabel}`);
@@ -404,30 +557,93 @@ class IntercomM3PocPanel extends HTMLElement {
   speakerOutput() { return this.outputDevices?.find(device=>device.kind==="audiooutput"&&device.label.trim().toLowerCase()==="speaker"&&device.deviceId); }
   outputReady() {
     const audio=this.outputAudio;
-    if(!audio)return true;
+    if (!audio || this.routingPending) return true;
     const now=performance.now();
     if(Number.isFinite(audio.currentTime)&&audio.currentTime>this.outputLastTime){this.outputLastTime=audio.currentTime;this.outputLastAdvance=now;this.metrics.outputElementAdvances++;}
-    return !this.routingPending&&!audio.paused&&!audio.ended&&!audio.muted&&audio.volume>0&&audio.readyState>=2&&now-this.outputLastAdvance<500;
+    return !audio.paused&&!audio.ended&&!audio.muted&&audio.volume>0&&audio.readyState>=2&&now-this.outputLastAdvance<500;
   }
-  async useSpeaker() {
-    const device=this.speakerOutput();
-    if(!this.callId||!this.inflight||!device||this.outputAudio)return;
-    const attempt=this.attempt;
+  useSpeaker() {
+    const device = this.speakerOutput();
+    if (device) return this.useAudioElement(device);
+  }
+  async useAudioElement(device) {
+    if (!this.callId || !this.inflight || !this.roomGain || this.outputAudio) return;
+    const attempt = this.attempt;
+    let audio;
     try {
-      const audio=document.createElement("audio");
-      if(typeof audio.setSinkId!=="function"||!this.ctx.createMediaStreamDestination)throw new Error("Speaker selection is unavailable in this browser");
-      this.outputAudio=audio; this.outputBridge=this.ctx.createMediaStreamDestination();
-      this.outputSwitchStarted=performance.now();this.outputLastTime=0;this.outputLastAdvance=-Infinity;this.routingPending=true;
-      this.metrics.requestedOutput="Speaker";this.metrics.routeControl="media_element";this.metrics.routeApplied=false;this.metrics.outputElementAdvances=0;this.metrics.outputStageLatency="unmeasured";this.metrics.playoutDeadlineScope="worklet; added media-element stage unmeasured";
-      audio.hidden=true;audio.setAttribute("playsinline","");audio.srcObject=this.outputBridge.stream;this.append(audio);
-      for(const event of ["error","ended"])audio.addEventListener(event,()=>{if(this.inflight&&this.outputAudio===audio)this.cleanup("Speaker output stopped.",true);});
-      this.node.connect(this.outputBridge);this.node.disconnect(this.ctx.destination);
-      // Invoke both while the button's user activation is current. No playback-only AudioSession change.
-      const selecting=Promise.all([audio.setSinkId(device.deviceId),audio.play()]);
-      this.status="Selecting speaker output…";this.render();
-      await bounded(selecting,3000,"Speaker selection timed out");this.assertAttempt(attempt);
-      this.routingPending=false;this.metrics.routeApplied=true;this.updateConnected();
-    }catch(error){if(attempt===this.attempt&&this.inflight)await this.cleanup("Speaker output unavailable; start a new call to retry.",true);}
+      audio = document.createElement("audio");
+      this.outputAudio = audio;
+      if (!this.ctx.createMediaStreamDestination || (device && typeof audio.setSinkId !== "function")) {
+        throw new Error("Audio output selection unavailable");
+      }
+      this.outputBridge = this.ctx.createMediaStreamDestination();
+      this.outputLastTime = 0;
+      this.outputLastAdvance = -Infinity;
+      this.routingPending = true;
+      this.routeMessage = "";
+      this.metrics.requestedOutput = device ? "Speaker" : "System output via media element";
+      this.metrics.routeControl = "media_element";
+      this.metrics.routeApplied = false;
+      this.metrics.outputElementAdvances = 0;
+      audio.hidden = true;
+      audio.muted = true;
+      audio.setAttribute("playsinline", "");
+      audio.srcObject = this.outputBridge.stream;
+      this.append(audio);
+      for (const event of ["error", "ended"]) {
+        audio.addEventListener(event, () => {
+          if (this.inflight && this.outputAudio === audio) {
+            this.restoreOutput("The media player stopped. Switched back to the original player.");
+          }
+        });
+      }
+      this.roomGain.connect(this.outputBridge);
+      // Start playback in the tap gesture. Keep the original player audible until play succeeds.
+      const selecting = device ? Promise.all([audio.setSinkId(device.deviceId), audio.play()]) : audio.play();
+      this.render();
+      await bounded(selecting, 2000, "Audio output timed out");
+      if (attempt !== this.attempt || !this.inflight || this.outputAudio !== audio) return;
+      this.roomGain.disconnect(this.ctx.destination);
+      this.outputDirectDisconnected = true;
+      audio.muted = false;
+      this.routingPending = false;
+      this.outputSwitchStarted = performance.now();
+      this.routeMessage = "Media player active.";
+      this.metrics.routeApplied = true;
+      this.metrics.outputStageLatency = "unmeasured";
+      this.metrics.playoutDeadlineScope = "worklet; added media-element stage unmeasured";
+      this.updateConnected();
+    } catch {
+      if (attempt === this.attempt && this.inflight && (!audio || this.outputAudio === audio)) {
+        this.restoreOutput("The media player couldn’t start. Using the original player.");
+      }
+    }
+  }
+  restoreOutput(message) {
+    if (this.outputAudio) this.outputAudio.muted = true;
+    if (this.outputDirectDisconnected) this.roomGain.connect(this.ctx.destination);
+    if (this.outputBridge) {
+      try { this.roomGain.disconnect(this.outputBridge); } catch {}
+    }
+    this.releaseOutputElement();
+    this.routeMessage = message;
+    this.metrics.routeApplied = false;
+    this.metrics.routeControl = "audio_context";
+    this.metrics.outputStageLatency = "not_applicable";
+    this.metrics.playoutDeadlineScope = "worklet";
+    this.render();
+  }
+  releaseOutputElement() {
+    const audio = this.outputAudio;
+    const bridge = this.outputBridge;
+    this.outputAudio = null;
+    this.outputBridge = null;
+    this.outputDirectDisconnected = false;
+    this.routingPending = false;
+    if (audio) {
+      try { audio.pause(); audio.srcObject = null; audio.remove(); } catch {}
+    }
+    bridge?.stream.getTracks().forEach(track => track.stop());
   }
   async toggleMute() {
     if(!this.callId||!this.inflight)return;
@@ -445,12 +661,12 @@ class IntercomM3PocPanel extends HTMLElement {
     this.cleaning=true; this.inflight=false; this.attempt++;this.resumePending=false;this.resumeMessage="";this.recovery=null;this.recoveryUsed=null;this.recoveryHealth=false;this.captureEpoch=null;
     const callId=this.callId, ownerGeneration=this.ownerGeneration, ctx=this.ctx, awaitingPermission=this.permissionPending;
     const clientReason=reason==="Media progress stopped."?"watchdog":reason==="Home Assistant control connection lost."?"control_lost":/^(Call|Media) ended:/.test(reason||"")?"media_ended":reason==="USER_HANGUP"?"user_hangup":/PAGE_HIDDEN|PANEL_REMOVED|LEFT_CALL_SCREEN/.test(reason||"")?"page_hidden":reason==="Audio context stopped."?"audio_context":reason==="Microphone stopped."?"microphone":reason==="Audio processing failed."?"audio_processing":/^Call unavailable:/.test(reason||"")?"setup_error":"other";
-    if(callId&&this.metrics.watchdog)sendCallDiagnostic(this._hass?.connection,{type:"intercom_native/call_diagnostic",call_id:callId,owner_generation:ownerGeneration,snapshot:this.metrics.watchdog,terminal:true,client_reason:clientReason}); this.permissionPromise=null; this.pendingStart=null; this.callId=null; this.ownerGeneration=null; this.intervals?.forEach(clearInterval); this.intervals=[]; try{this.unsubscribe?.();}catch{} this.unsubscribe=null;
+    if(callId&&this.metrics.watchdog)sendCallDiagnostic(this._hass?.connection,{type:"intercom_native/call_diagnostic",call_id:callId,owner_generation:ownerGeneration,snapshot:this.metrics.watchdog,terminal:true,client_reason:clientReason}); this.pendingStart=null; this.callId=null; this.ownerGeneration=null; this.intervals?.forEach(clearInterval); this.intervals=[]; try{this.unsubscribe?.();}catch{} this.unsubscribe=null;
     if(this.controlLost)this._hass?.connection?.removeEventListener?.("disconnected",this.controlLost); this.controlLost=null;
-    this.fetchController?.abort();this.fetchController=null;if(this.attachTimer){clearTimeout(this.attachTimer);this.attachTimer=null;} if(this.attachReject){this.attachReject(new Error("CALL_ABORTED"));this.attachReject=null;} if(this.ws){this.ws.onopen=null;this.ws.onmessage=null;this.ws.onerror=null;this.ws.onclose=null;try{this.ws.close();}catch{}} this.ws=null; this.node?.port.postMessage({type:"clear"}); try{this.silenceSource?.stop();}catch{} try{this.source?.disconnect();}catch{} try{this.node?.disconnect();}catch{} this.stream?.getTracks().forEach(track=>track.stop()); this.stream=null; this.silenceSource=null; this.source=null; this.ctx=null; this.node=null; this.playbackPending=[];
-    const outputAudio=this.outputAudio, outputBridge=this.outputBridge;this.outputAudio=null;this.outputBridge=null;this.outputDevices=[];this.routingPending=false;
-    if(outputAudio){try{outputAudio.pause();outputAudio.srcObject=null;outputAudio.remove();}catch{}}
-    outputBridge?.stream.getTracks().forEach(track=>track.stop());
+    this.fetchController?.abort();this.fetchController=null;if(this.attachTimer){clearTimeout(this.attachTimer);this.attachTimer=null;} if(this.attachReject){this.attachReject(new Error("CALL_ABORTED"));this.attachReject=null;} if(this.ws){this.ws.onopen=null;this.ws.onmessage=null;this.ws.onerror=null;this.ws.onclose=null;try{this.ws.close();}catch{}} this.ws=null; this.node?.port.postMessage({type:"clear"}); try{this.silenceSource?.stop();}catch{} try{this.source?.disconnect();}catch{} try{this.micGain?.disconnect();}catch{} this.micGain=null; try{this.roomGain?.disconnect();}catch{} this.roomGain=null; try{this.node?.disconnect();}catch{} this.stream?.getTracks().forEach(track=>track.stop()); this.stream=null; this.silenceSource=null; this.source=null; this.ctx=null; this.node=null; this.playbackPending=[];
+    this.releaseOutputElement();
+    this.outputDevices = [];
+    this.routeMessage = "";
     this.retryOffered=reason==="Media progress stopped."||/^(?:Call|Media) ended: (?:CLOCK_(?:INVALID|STALE|UNTRUSTED)|ENDPOINT_(?:CLOSED|IO_ERROR|TLS_ERROR|BUSY_1|END_(?:9|10|11))|MEDIA_TIMEOUT|UPGRADE_TIMEOUT|RECOVERY_(?:TIMEOUT|NOT_READY))$/.test(reason||"");
     this.status=(this.retryOffered?"Audio was interrupted and the call ended. Select RETRY CALL to start a new call.":reason||"Call ended")+(awaitingPermission?" Dismiss the browser microphone prompt before starting another call.":""); this.metrics.backend="TERMINATED"; this.render();
     this.cleanupPromise=(async()=>{ if(ctx)await bounded(ctx.close(),3000,"AUDIO_CLOSE_TIMEOUT").catch(()=>{}); if(tellServer&&callId&&this._hass?.connection)await bounded(this._hass.connection.sendMessagePromise({type:"intercom_native/stop",call_id:callId,owner_generation:ownerGeneration,client_reason:clientReason,...(reason==="Media progress stopped."&&this.metrics.watchdog?{watchdog:this.metrics.watchdog}:{})}),3000,"STOP_TIMEOUT").catch(()=>{}); this.cleaning=false; if(this.pendingConfig){const config=this.pendingConfig;this.pendingConfig=null;this.setConfig(config);}else this.render(); })();

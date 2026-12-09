@@ -17,6 +17,7 @@ assert.ok(requests.every(r=>r.type==='intercom_native/browser_attempt'));
 assert.equal(panel.status,'Secure HTTPS ingress is required for audio testing.');
 assert.equal(requests.at(-1).secure_context,false);
 assert.equal(requests.at(-1).attempt_id,'A'.repeat(22)+'.1');
+assert.equal(requests.at(-1).frontend_build,'0.5.0b8-tracking-r2-home-lab');
 context.isSecureContext=true;context.location.protocol='https:';context.document.visibilityState='hidden';
 await panel.call(true);await new Promise(setImmediate);
 assert.equal(requests.at(-1).code,'PAGE_HIDDEN');

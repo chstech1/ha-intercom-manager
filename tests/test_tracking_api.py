@@ -17,13 +17,15 @@ async def main():
  tracker=Tracker();manager=SimpleNamespace(tracking=tracker,permitted=lambda u,r:False,runtimes={ROOM:object()})
  user=SimpleNamespace(is_admin=False,id='user')
  msg={'room_id':ROOM,'attempt_id':'A'*22+'.1','code':'SECURE_HTTPS_REQUIRED','elapsed_ms':10,
-      'secure_context':False,'visible':True,'synthetic_silence':False}
+      'secure_context':False,'visible':True,'synthetic_silence':False,
+      'frontend_build':'0.5.0b8-tracking-r2-home-lab'}
  try:await ns['browser_attempt'](manager,user,None,None,msg)
  except Refused as e:assert str(e)=='NOT_AUTHORIZED'
  else:raise AssertionError('nonpermitted writer')
  user.is_admin=True
  accepted=await ns['browser_attempt'](manager,user,None,None,msg);assert accepted['accepted']
  assert tracker.events[-1][1]['code']=='SECURE_HTTPS_REQUIRED'
+ assert tracker.events[-1][1]['frontend_build']==msg['frontend_build']
  for i in range(59):await ns['browser_attempt'](manager,user,None,None,msg)
  assert not (await ns['browser_attempt'](manager,user,None,None,msg))['accepted']
  assert len(tracker.events)==60 and len(tracker.browser_rates)==1

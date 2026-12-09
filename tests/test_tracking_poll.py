@@ -1,5 +1,5 @@
 """Cross-layer polling/cursor/time correlation without using a network or enrollment secrets."""
-import asyncio,importlib.util,sys,types
+import asyncio,errno,importlib.util,sys,types
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
@@ -23,9 +23,12 @@ async def main():
       'received_utc':'2026-12-08T13:17:00+00:00','elapsed_ms':100,'cursor':{'boot_id':BOOT,'sequence':1},
       'events':[{'schema':1,'boot_id':BOOT,'sequence':1,'uptime_ms':0,'event':'boot','data':{'cause':'unknown'}}],
       'more':False,'gap':False,'boot':None}
+  failed=False
   async def read(target,credentials,cursor):
    assert credentials=='PRIVATE_PASSWORD_SENTINEL'
    tracker.stopping=True
+   if failed:
+    raise OSError(errno.ENETUNREACH, 'PRIVATE_SSH_FAILURE_TEXT')
    return observed
   stub.read_tracking=read
   # Avoid the normal 30-second inter-poll sleep in the fixture only.
@@ -39,6 +42,15 @@ async def main():
   event=next(row for row in tracker.journal.recent if row['event']=='speaker.event')
   assert event['data']['source_time_utc']=='2026-12-08T13:15:00+00:00'
   assert tracker.cursor_store.saved[ROOM]['anchor_uptime_ms']==120000
+  failed=True;tracker.stopping=False;module.asyncio.sleep=no_sleep
+  try:await tracker.speakers()
+  finally:module.asyncio.sleep=real_sleep
+  offline=tracker.journal.recent[-1]
+  assert offline['event']=='speaker.poll_failed' and offline['room_id']==ROOM
+  assert offline['data']['errno']==errno.ENETUNREACH
+  assert 'PRIVATE_SSH_FAILURE_TEXT' not in str(offline)
+  assert tracker.speaker_cursor[ROOM]['sequence']==1
+  failed=False
   observed.update(sample={'boot_id':NEW,'uptime_ms':1000},observed_uptime_ms=1000,
       cursor={'boot_id':NEW,'sequence':2},events=[observed['events'][0]|{'boot_id':NEW,'sequence':2}],
       received_utc='2026-12-08T13:20:00+00:00')

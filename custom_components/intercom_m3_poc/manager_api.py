@@ -196,7 +196,7 @@ async def browser_attempt(manager, user, principal, connection, msg):
         raise Refused("NOT_AUTHORIZED")
     if room_id not in manager.runtimes:
         raise Refused("UNKNOWN_ROOM")
-    if (msg.get("frontend_build", "unknown") not in ("unknown", "0.5.0b8-tracking", "0.5.0b8-tracking-r2")
+    if (msg.get("frontend_build", "unknown") not in ("unknown", "0.5.0b8-tracking", "0.5.0b8-tracking-r2", "0.5.0b8-tracking-r2-home-lab")
             or msg["code"] not in BROWSER_CODES or not re.fullmatch(r"[A-Za-z0-9_-]{22}\.[0-9]{1,10}", msg["attempt_id"])
             or type(msg["elapsed_ms"]) is not int or not 0 <= msg["elapsed_ms"] <= 3600000):
         raise Refused("INVALID_REQUEST")

@@ -1,6 +1,6 @@
 # Intercom diagnostic tracking — spare-speaker lab candidate
 
-**Status: local candidate 0.5.0b8, diagnostic revision R2. Not deployed, merged, published, or physically accepted.**
+**Status: local Intercom Manager home-lab candidate 0.5.0b8 with Marlin’s R2 diagnostics and the local phone-audio controls. Not deployed, published, or physically accepted.**
 
 Use a separate Home Assistant test instance and the owner's spare speaker. Do not install these artifacts on the client's production Home Assistant or Living Room speaker. These logs start when this candidate is installed; they cannot reconstruct the missing historical 8:15 a.m. record.
 
@@ -60,6 +60,8 @@ Administrator-only authenticated WebSocket command (timestamps must include an o
 ```
 
 The response contains events, retention coverage, invalid-line count, persistence health and `absence_means: unverified`. If `more` is true, repeat with the returned `next_cursor` object in a `cursor` field; do not paginate with the last timestamp because timestamps may repeat or move backwards. `cursor_found: false` means the retained window no longer contains that cursor. Events are ordered by journal sequence, with source/receipt timestamps available for correlation.
+
+For a room that drops offline, export a few minutes on either side of the first `room.transition` with `reachable: false`. Compare the endpoint failure or reconnect reason with `speaker.poll_failed` and the speaker events that arrive after reconnection. An unchanged speaker boot ID with changed carrier or route points toward connectivity, while a changed voice-process identity on the same boot points toward an application restart. A changed boot ID establishes a reboot, not why it rebooted. Query the same time window without the room filter to include HA stop/start, clock, and resource events.
 
 An offline copy of the HA journal can also be queried without credentials or any network connection:
 

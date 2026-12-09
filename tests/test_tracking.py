@@ -106,13 +106,23 @@ async def main():
         async def availability(): return present
         runtime.availability=availability
         runtime.room_status=lambda:{'busy':False,'muted':None}
+        client=SimpleNamespace(closed=False,clock=SimpleNamespace(fresh=lambda now:True))
+        task=SimpleNamespace(done=lambda:False)
+        pool=SimpleNamespace(entries={ROOM:(client,[task])},last_errors={})
         manager=SimpleNamespace(hass=SimpleNamespace(config=SimpleNamespace(path=lambda *args:str(Path(temp)/'tracker'))),
-            entry=SimpleNamespace(entry_id='test'),runtimes={ROOM:runtime},calls={},endpoint_pool=None,notify=lambda:None)
+            entry=SimpleNamespace(entry_id='test'),runtimes={ROOM:runtime},calls={},endpoint_pool=pool,notify=lambda:None)
         tracker=Tracker(manager)
         await tracker.sample();assert tracker.rooms[ROOM]['state']=='online'
+        # The pool can retain the old entry briefly while the watchdog reconnects.
+        task.done=lambda:True;pool.last_errors[ROOM]='ENDPOINT_PEER_EOF'
         present=False;await tracker.sample();assert tracker.rooms[ROOM]['state']=='offline'
+        offline=tracker.rooms[ROOM]
+        assert (offline['connection_present'],offline['clock_fresh'],offline['endpoint_code'])==(False,False,'ENDPOINT_PEER_EOF')
+        pool.entries[ROOM]=(client,[]);pool.last_errors.clear()
+        present=True;await tracker.sample();assert tracker.rooms[ROOM]['state']=='online'
         transitions=[r for r in tracker.journal.recent if r['event']=='room.transition']
-        assert len(transitions)==2 and transitions[0]['room_id']==ROOM
+        assert [r['data']['state'] for r in transitions]==['online','offline','online']
+        assert all(r['room_id']==ROOM for r in transitions)
         async def broken():raise RuntimeError('PRIVATE_CONFIGURATION_SENTINEL')
         runtime.availability=broken;await tracker.sample()
         assert tracker.rooms[ROOM]['state']=='unknown'

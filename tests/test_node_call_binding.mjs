@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';import {readFileSync} from 'node:fs';import vm from 'node:vm';import {TextEncoder} from 'node:util';
 let oldStopped=0,oldCleared=0;const freshTrack={addEventListener(){},stop(){}};const stream={getTracks:()=>[freshTrack]};
-class AudioContext{constructor(){this.sampleRate=48000;this.state='running';this.destination={};this.audioWorklet={addModule:async()=>{}}}async resume(){} async close(){} addEventListener(){} createMediaStreamSource(){return {connect(){},disconnect(){}}}}
+class AudioContext{constructor(){this.sampleRate=48000;this.state='running';this.destination={};this.audioWorklet={addModule:async()=>{}}}async resume(){} async close(){} addEventListener(){} createMediaStreamSource(){return {connect(){},disconnect(){}}} createGain(){return {gain:{value:1},connect(){},disconnect(){}}}}
 class AudioWorkletNode{constructor(){this.port={postMessage(){}}}addEventListener(){}connect(){}disconnect(){}}
 const c=vm.createContext({TextEncoder,performance:{now:()=>10000},HTMLElement:class{},setTimeout,clearTimeout,clearInterval,isSecureContext:true,location:{protocol:'https:'},document:{visibilityState:'visible'},navigator:{mediaDevices:{getUserMedia:async()=>stream}},AudioContext,AudioWorkletNode});
 vm.runInContext(readFileSync(new URL('../custom_components/intercom_m3_poc/frontend/panel.js',import.meta.url),'utf8'),c);const P=c.IntercomM3FrontendTest.IntercomM3PocPanel,p=Object.create(P.prototype),nodes=new Map();p.shadowRoot={innerHTML:'',querySelector(s){if(!nodes.has(s))nodes.set(s,{});return nodes.get(s)}};let requests=[];
@@ -17,6 +17,3 @@ p.attempt++;callback({data:{type:'capture'}});assert.equal(received,1,'old attem
 p.attempt--;p.node={port:{}};callback({data:{type:'capture'}});assert.equal(received,1,'old node delivered capture');
 p.node=callNode;p.inflight=false;callback({data:{type:'capture'}});assert.equal(received,1,'ended call delivered capture');
 console.log('PASS: queued events from old attempt, node or ended call are ignored');
-
-
-
