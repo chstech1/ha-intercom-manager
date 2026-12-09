@@ -496,8 +496,13 @@ class Tracker:
                     if observed.get("boot"):
                         self.emit("speaker.boot_record", room_id=device_id, evidence=observed["boot"])
                     for event in observed["events"]:
-                        self.emit("speaker.event", room_id=device_id, evidence=event,
-                                  **self.source_time(device_id, event))
+                        timing = self.source_time(device_id, event)
+                        if event["event"] in ("wifi_disconnected", "wifi_reconnected"):
+                            self.emit("speaker." + event["event"], room_id=device_id, layer="wifi",
+                                      boot_id=event["boot_id"], uptime_ms=event["uptime_ms"],
+                                      **event["data"], **timing)
+                        else:
+                            self.emit("speaker.event", room_id=device_id, evidence=event, **timing)
                     self.speaker_cursor[device_id] = observed["cursor"] | {
                         "anchor_utc": anchors[boot]["utc"], "anchor_uptime_ms": anchors[boot]["uptime_ms"],
                         "anchor_uncertainty_ms": anchors[boot]["uncertainty_ms"]}

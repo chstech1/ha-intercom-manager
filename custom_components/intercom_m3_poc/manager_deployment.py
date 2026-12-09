@@ -21,6 +21,7 @@ from homeassistant.helpers.storage import Store
 from .speaker_deployment import (SpeakerTarget, EphemeralCredentials, PreflightError,
     read_only_preflight, read_private_preferences, stage_permanent_package, permanent_action,
     cleanup_permanent_stage, ApprovedBuild, _validate_target, LAB_STOCK_RELEASES, RAM_SHA256, STOCK_SHA256)
+from . import stock_lab
 
 ACTIONS = {"adopt", "install", "rollback_previous", "restore_stock", "remove"}
 PUBLIC_FILES = {"application", "S99ha-speaker", "bootstrap.sh", "transaction.sh",
@@ -1063,19 +1064,58 @@ class DeploymentManager:
         try:
             while not self.closed:
                 for device_id in list(self.state["devices"]):
+                    if device_id in self.blocked_devices:
+                        continue
+                    lab = self.root / device_id / stock_lab.MARKER
                     active = self.root / device_id / "active-install.json"
-                    if device_id not in self.blocked_devices and (initial or await self.hass.async_add_executor_job(active.exists)):
-                        try:
+                    try:
+                        if await self.hass.async_add_executor_job(lab.exists):
+                            await self._maintain_stock_lab(device_id, lab)
+                        elif initial or await self.hass.async_add_executor_job(active.exists):
                             await self._boot_reconcile(device_id, initial)
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception:
-                            # Fixed status only; no exception/credential/path is logged.
-                            pass
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        # Fixed status only; no exception/credential/path is logged.
+                        pass
                 initial = False
                 await asyncio.sleep(30)
         except asyncio.CancelledError:
             raise
+
+    async def _maintain_stock_lab(self, device_id, path):
+        """Issue a boot ticket only for an explicitly commissioned sidecar."""
+        tracker = getattr(self, "tracking_observer", None)
+        reserved = False
+        try:
+            marker = stock_lab.validate_marker(json.loads(
+                await self.hass.async_add_executor_job(_private_read, path)))
+            target, credentials = await self.hass.async_add_executor_job(self._enrollment, device_id)
+            if self.closed or device_id in self.tasks or self.is_target_busy(target.host):
+                return
+            state, observation = await stock_lab.inspect(target, credentials)
+            if state != "stock":
+                return
+            async with self.lock:
+                if (self.closed or device_id in self.tasks or self.has_reserved_host(target.host)
+                        or self.is_target_busy(target.host)):
+                    return
+                self.reservations.add(target.host)
+                reserved = True
+            await self.quiesce_target(target.host, preserve_outage=True)
+            state, observation = await stock_lab.inspect(target, credentials)
+            if state != "stock":
+                return
+            await stock_lab.start(target, credentials, marker, observation)
+            if tracker:
+                tracker("stock_lab.start_requested", room_id=device_id)
+        except (PreflightError, OSError, ValueError) as error:
+            if tracker:
+                code = str(error) if isinstance(error, PreflightError) else "LAB_RUNTIME_CONFIGURATION_INVALID"
+                tracker("stock_lab.start_failed", room_id=device_id, code=code)
+        finally:
+            if reserved:
+                self.reservations.discard(target.host)
 
     async def _boot_reconcile(self, device_id, initial):
         async with self.lock:

@@ -167,13 +167,35 @@ class IntercomM3PocPanel extends HTMLElement {
   emptyMetrics() { return { pocVersion: this.panelConfig?.version || "0.4.10", frontendBuild:"0.4.10", callerInput:"unknown", callMode:this.callMode||"full_duplex", admissionAvailable:null, admissionBusy:null, simulation: this.panelConfig?.simulation!==false, endpointBackend:this.panelConfig?.backend||"simulation", path: "unknown", audioAgeLimitUs: 2000000, captureFrames: 0, capturePeak: 0, nonzeroCaptureFrames: 0, renderedFrames: 0, txDrops: 0, rxDrops: 0, staleDrops: 0, clockStaleDrops: 0, browserClockRejectedSamples: 0, browserClockRejectedUncertaintyMaxUs: 0, admissionExpiredDrops: 0, mainQueueDrops: 0, workletQueueDrops: 0, workletDeadlineDrops: 0, receivedMediaAgeMaxUs: 0, workletQueueResidenceMaxUs: 0, clockUncertaintyUs: 0, outputLeadUs: 0, baseLatencyUs: 0, outputLatencyUs: 0, clockFresh: false, backend: "IDLE", server: {}, physicalIoLatency: "unproven", acousticLatency: "unproven", outputRoute: "unknown" }; }
   setConfig(config) { if(this.callId||this.inflight||this.cleaning){this.pendingConfig={...this.pendingConfig,...config};return;} const previousDeviceId=this.panelConfig.device_id; this.panelConfig={...this.panelConfig,...config}; this.metrics=this.emptyMetrics(); if(config?.device_id&&config.device_id!==previousDeviceId)this.selectedDeviceId=String(config.device_id); this.render(); }
   set panel(value) { if (!this.callId && !this.inflight) this.setConfig(value?.config || {}); }
-  set hass(value) { const previous=this._hass?.connection,next=value?.connection;if(previous!==next){this.roomRequest=Symbol();if(previous)this.rooms=[];this.roomLoad="unknown";if(previous&&this.roomControlLost)previous.removeEventListener?.("disconnected",this.roomControlLost);this.roomControlLost=()=>{this.roomRequest=Symbol();this.rooms=[];this.roomLoad="failed";this.render();};next?.addEventListener?.("disconnected",this.roomControlLost);}this._hass=value;this.render();if(previous!==next&&this.isConnected)this.refreshRooms(); }
+  set hass(value) {
+    const previous = this._hass?.connection, next = value?.connection;
+    this._hass = value;
+    if (previous === next) return;
+    this.roomRequest = Symbol();
+    if (previous) this.rooms = [];
+    this.roomLoad = "unknown";
+    if (previous && this.roomControlLost) previous.removeEventListener?.("disconnected", this.roomControlLost);
+    this.roomControlLost = () => {
+      this.roomRequest = Symbol();
+      this.rooms = [];
+      this.roomLoad = "failed";
+      this.render();
+    };
+    next?.addEventListener?.("disconnected", this.roomControlLost);
+    this.render();
+    if (this.isConnected) this.refreshRooms();
+  }
   connectedCallback() { if(this.roomControlLost)this._hass?.connection?.addEventListener?.("disconnected",this.roomControlLost);addEventListener("pagehide", this.onPageHide); document.addEventListener("visibilitychange", this.onVisibility); this.render(); this.refreshRooms();if(!this.roomInterval)this.roomInterval=setInterval(()=>{if(document.visibilityState==="visible"&&!this.inflight&&!this.cleaning)this.refreshRooms();},5000); }
   disconnectedCallback() { this.roomRequest=Symbol();removeEventListener("pagehide", this.onPageHide); document.removeEventListener("visibilitychange", this.onVisibility);if(this.roomInterval)clearInterval(this.roomInterval);this.roomInterval=null;if(this._hass?.connection&&this.roomControlLost)this._hass.connection.removeEventListener?.("disconnected",this.roomControlLost);this.rooms=[];this.roomLoad="unknown";this.cleanup("PANEL_REMOVED", true); }
   roomEntry(value) { if(!value?.device_id)return null; const boolean=key=>typeof value[key]==="boolean"?value[key]:null; return {deviceId:String(value.device_id),name:String(value.room_name||value.name||this.panelConfig.room_name||"Intercom room").slice(0,80),available:boolean("available"),busy:boolean("busy"),muted:boolean("muted")}; }
   async refreshRooms() {
     if(this.panelConfig.announcement_only||!this._hass?.connection||this.inflight||this.cleaning)return;
-    const request=Symbol();this.roomRequest=request;this.roomLoad="checking";this.render();
+    const request=Symbol();
+    this.roomRequest=request;
+    if (this.roomLoad !== "complete") {
+      this.roomLoad = "checking";
+      this.render();
+    }
     try{const result=await bounded(this._hass.connection.sendMessagePromise({type:"intercom_native/list_devices"}),5000,"CONTROL_TIMEOUT");if(this.roomRequest!==request||this.inflight)return;const values=Array.isArray(result)?result:result?.devices;this.rooms=(Array.isArray(values)?values:[]).map(value=>this.roomEntry(value)).filter(Boolean);if(!this.callId&&!this.rooms.some(room=>room.deviceId===this.selectedDeviceId))this.selectedDeviceId="";this.roomLoad="complete";}
     catch{if(this.roomRequest===request){this.rooms=[];this.roomLoad="failed";}}
     finally{if(this.roomRequest===request)this.render();}
@@ -184,10 +206,16 @@ class IntercomM3PocPanel extends HTMLElement {
     const room=this.rooms.find(value=>value.deviceId===this.selectedDeviceId), available=room?.available===true?"Online":room?.available===false?"Offline":"Unknown", ownCall=Boolean(room&&(this.callId||this.inflight)), busy=ownCall?"Busy — this call":room?.busy===true?"Busy":room?.busy===false?"Free":"Unknown";
     const roomMuted=ownCall&&typeof this.metrics.server?.room_mic_muted==="boolean"?this.metrics.server.room_mic_muted:room?.muted;
     const unavailable=this.callId || this.inflight || this.cleaning || this.permissionPending, cannotCall=unavailable||!room||room.available===false||room.busy===true;
-    const options=(!room?'<option value="" selected disabled>Choose a room</option>':"")+this.rooms.map((value,index)=>`<option value="${index}" ${value.deviceId===this.selectedDeviceId?"selected":""}>${this.escape(value.name)}</option>`).join("");
     const roomMessage=this.panelConfig.announcement_only?"":!room&&this.roomLoad==="checking"?"Checking rooms…":this.roomLoad==="failed"?"Room status unavailable. Try again.":!room?(this.rooms.length?"Choose an available room.":"No enrolled room available."):"";
     if (!this.audioSettings) {
-      this.shadowRoot.innerHTML = `<article><div id="call-view"></div>
+      this.shadowRoot.innerHTML = `<article><div id="call-view"><style>[hidden]{display:none!important}:host{display:block;padding:16px;max-width:760px;margin:auto;font:16px system-ui;color:var(--primary-text-color,#222)}article{border:1px solid var(--divider-color,#bbb);border-radius:14px;padding:20px;background:var(--card-background-color,#fff)}h1{font-size:1.5rem;margin-top:0}label{display:block;font-weight:700;margin:12px 0 6px}select,button{font:inherit;min-height:52px;border-radius:9px}select{box-sizing:border-box;width:100%;padding:0 12px}.state{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:16px 0}.state div{padding:10px;border-radius:8px;background:rgba(127,127,127,.1)}.state strong{display:block;font-size:.8rem}.actions{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}.actions button{font-weight:700}#call{background:#1976d2;color:#fff}#mute{background:#f2b705;color:#111}#hang{background:#b00020;color:#fff}button:disabled{opacity:.5}#status{padding:12px;border-left:5px solid #1976d2;background:rgba(25,118,210,.08)}details{margin-top:18px}details button{margin:6px}#phone-player-controls{margin-top:12px}#phone-player{padding:0 14px;color:inherit;background:var(--card-background-color,#fff);border:1px solid var(--divider-color,#777)}#audio-settings summary{cursor:pointer;min-height:44px;display:list-item;box-sizing:border-box;padding:11px 0}#audio-settings small{margin:2px 0 12px}.sensitivity{display:flex;justify-content:space-between;align-items:baseline;gap:12px}.sensitivity span{font-variant-numeric:tabular-nums}#audio-settings input[type=range]{display:block;box-sizing:border-box;width:100%;min-height:44px;margin:0;accent-color:var(--primary-color,#1976d2)}#audio-settings :focus-visible{outline:2px solid var(--primary-color,#1976d2);outline-offset:2px}small{display:block;margin:12px 0;line-height:1.45}pre{white-space:pre-wrap;font-size:.8rem;max-height:20rem;overflow:auto}@media(max-width:520px){.actions,.state{grid-template-columns:1fr}}</style><style id="compact-call-style"></style>
+        <h1>Intercom Lab</h1>
+        <label for="room">Room</label><select id="room"></select>
+        <p id="room-message" hidden></p>
+        <label for="mode">Call mode</label>
+        <select id="mode"><option value="full_duplex">Talk and listen</option><option value="speaker_only">Speak to room only</option></select>
+        <div id="call-state"></div>
+      </div>
         <div id="phone-player-controls" hidden>
           <button type="button" id="phone-player">Try media player</button>
           <small id="phone-player-status" role="status"></small>
@@ -202,6 +230,20 @@ class IntercomM3PocPanel extends HTMLElement {
             <small id="phone-audio-help">Set before calling. If you hear echo on loudspeaker, try System default.</small>
           </div>
         </details><div id="call-diagnostics"></div></article>`;
+      const roomPicker = this.shadowRoot.querySelector("#room");
+      roomPicker.onchange = () => {
+        if (!roomPicker.disabled && this.rooms.some(room => room.deviceId === roomPicker.value)) {
+          this.selectedDeviceId = roomPicker.value;
+        }
+        this.render();
+      };
+      const modePicker = this.shadowRoot.querySelector("#mode");
+      modePicker.onchange = () => {
+        if (!["full_duplex", "speaker_only"].includes(modePicker.value)) return;
+        this.callMode = modePicker.value;
+        this.metrics.callMode = this.callMode;
+        this.render();
+      };
       this.audioSettings = this.shadowRoot.querySelector("#audio-settings");
       this.shadowRoot.querySelector("#phone-player").onclick = () => {
         if (this.outputAudio) this.restoreOutput("");
@@ -225,6 +267,45 @@ class IntercomM3PocPanel extends HTMLElement {
         audioPreference("phoneAudio", this.phoneAudio);
       };
     }
+    const { compact, announcement_only: announcement } = this.panelConfig;
+    const heading = this.shadowRoot.querySelector("h1");
+    const title = compact ? this.panelConfig.title || room?.name || "Intercom" :
+      announcement ? "Live announcement microphone" : "Intercom Lab";
+    if (heading.textContent !== title) heading.textContent = title;
+    const compactStyle = this.shadowRoot.querySelector("#compact-call-style");
+    const compactCss = compact ? ":host{padding:0}.actions{display:flex;gap:12px}.actions button{flex:1;min-height:72px;font-size:1.4rem}#call{background:#216e39}#hang{order:0}#mute{order:1}#status{border:0;padding:0;background:none}button:focus-visible{outline:3px solid var(--primary-color,#1769aa);outline-offset:3px}" : "";
+    if (compactStyle.textContent !== compactCss) compactStyle.textContent = compactCss;
+
+    // Keep the native selects and their options mounted during status refreshes.
+    const roomPicker = this.shadowRoot.querySelector("#room");
+    const options = this.rooms.map(value =>
+      `<option value="${this.escape(value.deviceId)}">${this.escape(value.name)}</option>`).join("");
+    const optionsChanged = this.roomOptions !== options;
+    if (optionsChanged) {
+      roomPicker.innerHTML = '<option value="" disabled hidden>Choose a room</option>' + options;
+      this.roomOptions = options;
+    }
+    const selectedRoom = room?.deviceId || "";
+    if (optionsChanged || this.renderedRoom !== selectedRoom) {
+      roomPicker.value = selectedRoom;
+      this.renderedRoom = selectedRoom;
+    }
+    const modePicker = this.shadowRoot.querySelector("#mode");
+    if (this.renderedMode !== this.callMode) {
+      modePicker.value = this.callMode;
+      this.renderedMode = this.callMode;
+    }
+    for (const picker of [roomPicker, modePicker]) {
+      if (picker.disabled !== Boolean(unavailable)) picker.disabled = Boolean(unavailable);
+      if (picker.hidden !== Boolean(compact || announcement)) picker.hidden = Boolean(compact || announcement);
+    }
+    for (const selector of ["label[for=room]", "label[for=mode]"]) {
+      this.shadowRoot.querySelector(selector).hidden = Boolean(compact || announcement);
+    }
+    const roomNotice = this.shadowRoot.querySelector("#room-message");
+    if (roomNotice.textContent !== roomMessage) roomNotice.textContent = roomMessage;
+    roomNotice.hidden = !roomMessage;
+
     this.audioSettings.hidden = Boolean(this.panelConfig.announcement_only);
     this.shadowRoot.querySelector("#room-audio-settings").hidden = this.callMode !== "full_duplex";
     this.shadowRoot.querySelector("#phone-audio-settings").hidden = !this.androidAudio || this.callMode !== "full_duplex";
@@ -239,17 +320,15 @@ class IntercomM3PocPanel extends HTMLElement {
     const routeMessage = this.routeMessage || "";
     if (routeStatus.textContent !== routeMessage) routeStatus.textContent = routeMessage;
     routeStatus.hidden = !routeMessage;
-    this.shadowRoot.querySelector("#call-view").innerHTML = `<style>[hidden]{display:none!important}:host{display:block;padding:16px;max-width:760px;margin:auto;font:16px system-ui;color:var(--primary-text-color,#222)}article{border:1px solid var(--divider-color,#bbb);border-radius:14px;padding:20px;background:var(--card-background-color,#fff)}h1{font-size:1.5rem;margin-top:0}label{display:block;font-weight:700;margin:12px 0 6px}select,button{font:inherit;min-height:52px;border-radius:9px}select{box-sizing:border-box;width:100%;padding:0 12px}.state{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:16px 0}.state div{padding:10px;border-radius:8px;background:rgba(127,127,127,.1)}.state strong{display:block;font-size:.8rem}.actions{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}.actions button{font-weight:700}#call{background:#1976d2;color:#fff}#mute{background:#f2b705;color:#111}#hang{background:#b00020;color:#fff}button:disabled{opacity:.5}#status{padding:12px;border-left:5px solid #1976d2;background:rgba(25,118,210,.08)}details{margin-top:18px}details button{margin:6px}#phone-player-controls{margin-top:12px}#phone-player{padding:0 14px;color:inherit;background:var(--card-background-color,#fff);border:1px solid var(--divider-color,#777)}#audio-settings summary{cursor:pointer;min-height:44px;display:list-item;box-sizing:border-box;padding:11px 0}#audio-settings small{margin:2px 0 12px}.sensitivity{display:flex;justify-content:space-between;align-items:baseline;gap:12px}.sensitivity span{font-variant-numeric:tabular-nums}#audio-settings input[type=range]{display:block;box-sizing:border-box;width:100%;min-height:44px;margin:0;accent-color:var(--primary-color,#1976d2)}#audio-settings :focus-visible{outline:2px solid var(--primary-color,#1976d2);outline-offset:2px}small{display:block;margin:12px 0;line-height:1.45}pre{white-space:pre-wrap;font-size:.8rem;max-height:20rem;overflow:auto}@media(max-width:520px){.actions,.state{grid-template-columns:1fr}}${this.panelConfig.compact?":host{padding:0}.actions{display:flex;gap:12px}.actions button{flex:1;min-height:72px;font-size:1.4rem}#call{background:#216e39}#hang{order:0}#mute{order:1}#status{border:0;padding:0;background:none}button:focus-visible{outline:3px solid var(--primary-color,#1769aa);outline-offset:3px}":""}</style><h1>Intercom Lab</h1><label for="room">Room</label><select id="room" ${unavailable?"disabled":""}>${options}</select>${roomMessage?`<p>${this.escape(roomMessage)}</p>`:""}<label for="mode">Call mode</label><select id="mode" ${unavailable?"disabled":""}><option value="full_duplex" ${this.callMode==="full_duplex"?"selected":""}>Talk and listen</option><option value="speaker_only" ${this.callMode==="speaker_only"?"selected":""}>Speak to room only</option></select><small>Speak to room only sends phone audio to the room and does not transmit the room microphone.</small><div class="state" aria-label="Room and call status"><div><strong>Available</strong>${available}</div><div><strong>Busy</strong>${busy}</div><div><strong>Room microphone</strong>${roomMuted===true?"Muted":roomMuted===false?(this.callId&&this.inflight&&this.metrics.backend==="ACTIVE_FULL"?"On":this.callId&&this.inflight&&this.metrics.backend==="ACTIVE_SPEAKER_ONLY"&&!this.resumeMessage?"Unmuted — not transmitting":"Unmuted — transmission unconfirmed"):"Unknown"}</div><div><strong>Call</strong>${this.escape(this.metrics.backend==="IDLE"&&!this.inflight?"Idle":this.metrics.backend)}</div></div><p id="status" role="status" aria-live="polite">${this.escape(this.status)}</p><div class="actions"><button id="call" ${cannotCall?"disabled":""}>${this.retryOffered?"RETRY CALL":"CALL"}</button><button id="mute" ${this.callId?"":"disabled"}>${this.softMuted?"UNMUTE MY MIC":"MUTE MY MIC"}</button><button id="hang" ${this.callId||this.inflight?"":"disabled"}>HANG UP</button></div>${this.metrics.callMode==="full_duplex"&&((this.metrics.backend==="ACTIVE_SPEAKER_ONLY"&&(this.metrics.server?.room_mic_muted===false||this.resumeMessage))||(this.metrics.backend==="CONNECTING"&&this.resumeMessage))?`<p role="status" aria-live="polite">${this.escape(this.resumeMessage||"Room microphone is unmuted but not transmitting. Automatic recovery is pending or unavailable.")}</p>`:""}`;
+    this.shadowRoot.querySelector("#call-state").innerHTML = `<small>Speak to room only sends phone audio to the room and does not transmit the room microphone.</small><div class="state" aria-label="Room and call status"><div><strong>Available</strong>${available}</div><div><strong>Busy</strong>${busy}</div><div><strong>Room microphone</strong>${roomMuted===true?"Muted":roomMuted===false?(this.callId&&this.inflight&&this.metrics.backend==="ACTIVE_FULL"?"On":this.callId&&this.inflight&&this.metrics.backend==="ACTIVE_SPEAKER_ONLY"&&!this.resumeMessage?"Unmuted — not transmitting":"Unmuted — transmission unconfirmed"):"Unknown"}</div><div><strong>Call</strong>${this.escape(this.metrics.backend==="IDLE"&&!this.inflight?"Idle":this.metrics.backend)}</div></div><p id="status" role="status" aria-live="polite">${this.escape(this.status)}</p><div class="actions"><button id="call" ${cannotCall?"disabled":""}>${this.retryOffered?"RETRY CALL":"CALL"}</button><button id="mute" ${this.callId?"":"disabled"}>${this.softMuted?"UNMUTE MY MIC":"MUTE MY MIC"}</button><button id="hang" ${this.callId||this.inflight?"":"disabled"}>HANG UP</button></div>${this.metrics.callMode==="full_duplex"&&((this.metrics.backend==="ACTIVE_SPEAKER_ONLY"&&(this.metrics.server?.room_mic_muted===false||this.resumeMessage))||(this.metrics.backend==="CONNECTING"&&this.resumeMessage))?`<p role="status" aria-live="polite">${this.escape(this.resumeMessage||"Room microphone is unmuted but not transmitting. Automatic recovery is pending or unavailable.")}</p>`:""}`;
     this.shadowRoot.querySelector("#call-diagnostics").innerHTML = `<details id="diagnostics" ${detailsOpen?"open":""}><summary>Diagnostics and connection test</summary><p><strong>${simulated?"Simulation":"Real endpoint"}:</strong> ${simulated?"Synthetic endpoint; no physical hardware proof.":"Connected status requires endpoint answer, fresh clock, browser media, endpoint capture, and sink progress."}</p><button id="silent" ${cannotCall?"disabled":""}>TEST connection (silent uplink)</button><button id="speaker" ${!this.callId||!this.speakerOutput()||this.outputAudio?"disabled":""}>Use speaker (test)</button><button id="outputs">Check audio outputs</button><button id="copy">Copy metadata report</button><p><a href="/config/integrations/integration/intercom_m3_poc">Setup and removal</a></p><small>CALL requests microphone permission. Silent testing does not test the phone microphone or physical speech. Hiding the app, losing control, or any media failure ends the call and releases its audio input.</small><pre>${this.escape(JSON.stringify(this.metrics,null,2))}</pre></details>`;
     if(this.panelConfig.announcement_only){
-      for(const selector of ["#room","label[for=room]","#mode","label[for=mode]","#call","#silent","#speaker"])this.shadowRoot.querySelector(selector).hidden=true;
-      this.shadowRoot.querySelector("h1").textContent="Live announcement microphone";
+      for(const selector of ["#call","#silent","#speaker"])this.shadowRoot.querySelector(selector).hidden=true;
       this.shadowRoot.querySelector("small").textContent="Your microphone sends only to accepted destinations. End or leave this screen to release it. Destination microphones stay closed.";
       this.shadowRoot.querySelector(".state").innerHTML=`<div><strong>Source</strong>Foreground browser microphone</div><div><strong>Delivery</strong>${this.escape(this.metrics.backend)}</div>`;
     }
     if(this.panelConfig.compact){
-      for(const selector of ["#room","label[for=room]","#mode","label[for=mode]","#call-view small",".state","#diagnostics"])this.shadowRoot.querySelector(selector).hidden=true;
-      this.shadowRoot.querySelector("h1").textContent=this.panelConfig.title||room?.name||"Intercom";
+      for(const selector of ["#call-view small",".state","#diagnostics"])this.shadowRoot.querySelector(selector).hidden=true;
       const calling=Boolean(this.callId||this.inflight||this.cleaning);
       const call=this.shadowRoot.querySelector("#call"),hang=this.shadowRoot.querySelector("#hang"),mute=this.shadowRoot.querySelector("#mute");
       call.hidden=calling;call.textContent=this.retryOffered?"Retry call":"Call";
@@ -261,9 +340,9 @@ class IntercomM3PocPanel extends HTMLElement {
       if(this.status.startsWith("CONNECTED"))status.textContent=this.softMuted?"Connected · your microphone is muted":"Connected";
       else if(["Ready","USER_HANGUP","PANEL_REMOVED","LEFT_CALL_SCREEN"].includes(this.status))status.textContent=room?.available===false?"Speaker offline":room?.busy?"Speaker busy":room?"Ready to call":"Checking speaker…";
     }
-    this.shadowRoot.querySelector("#room").onchange=event=>{const selected=event.target.value!==""&&this.rooms[Number(event.target.value)];if(selected&&!unavailable)this.selectedDeviceId=selected.deviceId;this.render();};this.shadowRoot.querySelector("#mode").onchange=event=>{if(event.target.value==="full_duplex"||event.target.value==="speaker_only"){this.callMode=event.target.value;this.metrics.callMode=this.callMode;}this.render();};this.shadowRoot.querySelector("#call").onclick = () => this.call(); this.shadowRoot.querySelector("#silent").onclick = () => this.call(true); this.shadowRoot.querySelector("#hang").onclick = () => this.cleanup("USER_HANGUP", true); this.shadowRoot.querySelector("#mute").onclick = () => this.toggleMute(); this.shadowRoot.querySelector("#copy").onclick = () => this.copyReport(); this.shadowRoot.querySelector("#outputs").onclick = () => this.inspectOutputs(); this.shadowRoot.querySelector("#speaker").onclick = () => this.useSpeaker();const details=this.shadowRoot.querySelector("#diagnostics");details.open=detailsOpen;details.ontoggle=()=>{this.detailsOpen=details.open;};const focus=activeId&&this.shadowRoot.querySelector(`#${activeId}`);if(focus&&!focus.disabled)try{focus.focus({preventScroll:true});}catch{focus.focus();}
+    this.shadowRoot.querySelector("#call").onclick = () => this.call(); this.shadowRoot.querySelector("#silent").onclick = () => this.call(true); this.shadowRoot.querySelector("#hang").onclick = () => this.cleanup("USER_HANGUP", true); this.shadowRoot.querySelector("#mute").onclick = () => this.toggleMute(); this.shadowRoot.querySelector("#copy").onclick = () => this.copyReport(); this.shadowRoot.querySelector("#outputs").onclick = () => this.inspectOutputs(); this.shadowRoot.querySelector("#speaker").onclick = () => this.useSpeaker();const details=this.shadowRoot.querySelector("#diagnostics");details.open=detailsOpen;details.ontoggle=()=>{this.detailsOpen=details.open;};const focus=activeId&&this.shadowRoot.querySelector(`#${activeId}`);if(focus&&focus!==this.shadowRoot.activeElement&&!focus.disabled)try{focus.focus({preventScroll:true});}catch{focus.focus();}
   }
-  escape(value) { return String(value).replace(/[&<>]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c])); }
+  escape(value) { return String(value).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
   fail(reason) { this.status = reason; this.render(); }
   assertAttempt(attempt) { if (attempt !== this.attempt || !this.inflight) throw new Error("CALL_ABORTED"); }
   async requestMicrophone(attempt, audio) {

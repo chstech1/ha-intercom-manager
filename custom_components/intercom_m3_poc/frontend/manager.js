@@ -1,4 +1,4 @@
-import "./panel.js?v=0.5.0b8-tracking-r2-home-lab";
+import "./panel.js?v=0.5.0b8-tracking-r2-home-lab-room-picker";
 import { IntercomManagerClient, managerError, escapeHtml as esc, roomState } from "./client.js?v=0.4.10-r3";
 
 const pages = ["Overview", "Call", "Rooms", "Speakers", "People", "Announcements", "History", "Settings", "Diagnostics"];
@@ -11,6 +11,7 @@ const unsupported = text => `<p class="notice">${esc(text)}</p>`;
 export class IntercomManagerPanel extends HTMLElement {
   constructor() {
     super(); this.attachShadow({ mode: "open" }); this.page = "Overview"; this.snapshot = null; this.historyOffset = 0; this.epoch = 0;
+    this.roomReconnects = new Map();
     this.shadowRoot.innerHTML = `<style>
       :host{display:block;color:var(--primary-text-color,#172536);background:var(--primary-background-color,#f5f7fa);min-height:100%;font:16px system-ui;--accent:var(--primary-color,#1769aa)}
       *{box-sizing:border-box}header,main{max-width:1180px;margin:auto;padding:20px}header{padding-bottom:4px}h1{font-size:1.8rem;margin:0}h2{font-size:1.35rem;margin-top:0}h3{margin:0 0 8px}p{line-height:1.5}nav{display:flex;gap:8px;overflow-x:auto;padding:16px 0}button,input,select,textarea{font:inherit;border:1px solid var(--divider-color,#9aa8b8);border-radius:8px;min-height:46px;padding:10px;background:var(--card-background-color,#fff);color:inherit}button{cursor:pointer}button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible,a:focus-visible{outline:3px solid var(--accent);outline-offset:3px}button:disabled{opacity:.5;cursor:default}button.primary,nav button[aria-current=page]{background:var(--accent);color:#fff}.danger{color:var(--error-color,#b00020)}label{display:block;margin:14px 0 5px;font-weight:600}input:not([type=checkbox]),select,textarea{width:100%}textarea{min-height:100px;resize:vertical}.check{display:flex;align-items:center;gap:10px}.check input{min-height:24px;width:24px}section[hidden],div[hidden]{display:none!important}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:16px}.card,form,.notice{overflow-wrap:anywhere;background:var(--card-background-color,#fff);border:1px solid var(--divider-color,#d6dde5);border-radius:12px;padding:18px;margin-bottom:16px}.notice{border-left:4px solid var(--accent)}.muted,small{color:var(--secondary-text-color,#536779)}small{display:block;line-height:1.5}.actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:18px}.row{display:flex;flex-wrap:wrap;gap:12px;align-items:center}.row>*{flex:1;min-width:150px}.status{min-height:26px;margin:6px 0;color:var(--secondary-text-color,#536779)}dl{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:0}dt{font-size:.9rem;color:var(--secondary-text-color,#536779)}dd{margin:0}pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:60vh;overflow:auto;font-size:.85rem}table{width:100%;border-collapse:collapse;font-size:.9rem}th,td{text-align:left;padding:10px;border-bottom:1px solid var(--divider-color,#d6dde5)}.table{overflow-x:auto}.empty{padding:24px;text-align:center}.badge{display:inline-block;padding:4px 8px;border-radius:20px;background:rgba(127,127,127,.12);font-size:.85rem}a{color:var(--accent)}#call-host{display:block}details{margin:16px 0}summary{cursor:pointer;min-height:44px;padding:10px} @media(max-width:520px){header,main{padding:14px}h1{font-size:1.5rem}.grid{grid-template-columns:1fr}nav button{min-width:max-content}dl{grid-template-columns:1fr 1fr}.actions button{flex:1}th,td{padding:8px}}
@@ -59,12 +60,12 @@ export class IntercomManagerPanel extends HTMLElement {
     const rosterChanged=this.snapshot&&JSON.stringify(this.snapshot.rooms.map(room=>room.room_id))!==JSON.stringify(snapshot.rooms.map(room=>room.room_id));
     if(rosterChanged){this.shadowRoot.querySelector("#room-call").innerHTML="";this.announcementPanel?.cleanup("ROOM_ACCESS_CHANGED",true);this.announcementPanel=null;this.content("Announcements").innerHTML="";}
     const authorityChanged=this.snapshot&&(this.snapshot.revision!==snapshot.revision||this.snapshot.is_admin!==snapshot.is_admin||JSON.stringify(this.snapshot.rooms.map(room=>room.room_id))!==JSON.stringify(snapshot.rooms.map(room=>room.room_id)));
-    if(authorityChanged){this.viewRequest=Symbol();this.content("History").innerHTML=unsupported("Permissions or configuration changed. Reload History to fetch authorized records.");this.announcementSources=null;this.announcementResult=null;if(this.page==="Announcements"&&!this.announcementPanel?.inflight)this.content("Announcements").innerHTML=unsupported("Configuration changed. Reopen Announcements to reload authorized sources.");}
+    if(authorityChanged){this.roomReconnects.clear();this.viewRequest=Symbol();this.content("History").innerHTML=unsupported("Permissions or configuration changed. Reload History to fetch authorized records.");this.announcementSources=null;this.announcementResult=null;if(this.page==="Announcements"&&!this.announcementPanel?.inflight)this.content("Announcements").innerHTML=unsupported("Configuration changed. Reopen Announcements to reload authorized sources.");}
     this.snapshot = snapshot; const speakerTab=this.shadowRoot.querySelector('[data-page="Speakers"]'); if(speakerTab)speakerTab.hidden=!snapshot.is_admin;
     if (!snapshot.is_admin) { this.clearDeployment(); this.endpointProfiles=null; this.profileRequest=Symbol(); this.configuration = null; for (const name of ["Rooms", "Speakers", "People", "Settings", "Diagnostics"]) this.content(name).innerHTML = unsupported("Home Assistant administrator access is required for these controls."); }
     this.setStatus(`Connected · ${snapshot.rooms.length} permitted room${snapshot.rooms.length === 1 ? "" : "s"} · configuration ${snapshot.revision}`); this.paintLive();
   }
-  clearPrivateScreens() { const tab=this.shadowRoot.querySelector('[data-page="Speakers"]'); if(tab)tab.hidden=true; this.clearDeployment(); this.endpointProfiles=null; this.profileRequest=Symbol(); this.announcementPanel?.cleanup("CONTROL_LOST",true); this.announcementPanel=null; this.announcementSources=null; this.announcementResult=null; for (const name of ["Rooms", "Speakers", "People", "Settings", "History", "Diagnostics", "Announcements"]) this.content(name).innerHTML = unsupported("Reconnect to Home Assistant to load authorized data."); }
+  clearPrivateScreens() { this.roomReconnects.clear(); const tab=this.shadowRoot.querySelector('[data-page="Speakers"]'); if(tab)tab.hidden=true; this.clearDeployment(); this.endpointProfiles=null; this.profileRequest=Symbol(); this.announcementPanel?.cleanup("CONTROL_LOST",true); this.announcementPanel=null; this.announcementSources=null; this.announcementResult=null; for (const name of ["Rooms", "Speakers", "People", "Settings", "History", "Diagnostics", "Announcements"]) this.content(name).innerHTML = unsupported("Reconnect to Home Assistant to load authorized data."); }
   setStatus(message) { const node = this.shadowRoot.querySelector("#status"); if (node.textContent !== message) node.textContent = message; }
   paintNavigation() { this.shadowRoot.querySelectorAll("[data-page]").forEach(button => { button.setAttribute("aria-current", button.dataset.page === this.page ? "page" : "false"); if(button.dataset.page === "Speakers") button.hidden = !this.snapshot?.is_admin; }); }
   async navigate(page) {
@@ -94,14 +95,59 @@ export class IntercomManagerPanel extends HTMLElement {
     if(this.page === "Rooms")this.paintRoomVolumeStatus();
     if(this.page === "Announcements"){if(!this.content().querySelector("form"))this.paintAnnouncements();this.paintAnnouncementStatus();}
   }
+  async reconnectSpeaker(roomId) {
+    const room = this.snapshot?.rooms.find(candidate => candidate.room_id === roomId);
+    if (!room?.can_reconnect || room.busy || this.roomReconnects.get(roomId)?.pending) return;
+    const state = {pending: true, message: "Reconnecting to the speaker…"};
+    this.roomReconnects.set(roomId, state);
+    this.paintOverview();
+    const current = () => this.roomReconnects.get(roomId) === state;
+    try {
+      const result = await this.client.request("reconnect_room", {room_id: roomId});
+      if (current()) state.message = result.ready ? "Speaker reconnected and ready." :
+        "The room is still checking its connection. Check its status and try again if needed.";
+    } catch (error) {
+      if (current()) {
+        const code = managerError(error);
+        const messages = {
+          BUSY: "The room is busy or reconnecting. Try again when it is free.",
+          DEVICE_UPDATING: "Wait for the speaker update to finish, then reconnect.",
+          CLOCK_BOOTSTRAP_TIMEOUT: "The speaker responded, but its clock is still syncing. Try again in a moment.",
+          CLOCK_STALE: "The speaker’s clock is still syncing. Try again in a moment.",
+          CLOCK_UNTRUSTED: "The speaker’s clock is still syncing. Try again in a moment.",
+          TLS_PIN_MISMATCH: "The speaker’s identity could not be verified. Check its enrollment.",
+          TLS_ERROR: "The secure connection failed. Check the speaker’s enrollment.",
+          CONTROL_TIMEOUT: "Home Assistant took too long to respond. Check the room status before retrying.",
+        };
+        state.message = messages[code] || "Couldn’t reconnect. Check the speaker’s power and Wi-Fi, then try again.";
+      }
+    } finally {
+      if (current()) {
+        state.pending = false;
+        if (this.page === "Overview") this.paintOverview();
+        await this.refresh();
+      }
+    }
+  }
   paintOverview() {
     const rooms = this.snapshot?.rooms || [], calls = this.snapshot?.calls || [];
-    const active = this.shadowRoot.activeElement, focusId = active?.id, focusRoom = active?.dataset?.callRoom;
-    this.content("Overview").innerHTML = `<h2>Rooms</h2>${!this.snapshot ? unsupported("Room status is unavailable. No live availability can be inferred.") : ""}<div class="grid">${rooms.map(room => `<article class="card"><h3>${esc(room.name || room.room_name)}</h3><span class="badge">${roomState(room)}</span><dl><dt>Activity</dt><dd>${esc(room.activity || "Unknown")}</dd><dt>Room microphone</dt><dd>${room.muted === true ? "Muted" : room.muted === false ? "On" : "Unknown"}</dd><dt>Last report</dt><dd>${Number.isFinite(room.last_report_age_ms) ? `${Math.round(room.last_report_age_ms / 1000)} seconds ago` : "Unknown"}</dd><dt>Audio modes</dt><dd>${(room.supported_modes || []).map(mode => mode === "speaker_only" ? "Speak only" : "Talk and listen").join(", ") || "Unknown"}</dd></dl><div class="actions"><button type="button" data-call-room="${esc(room.device_id)}" ${room.available === false || room.busy || room.dnd ? "disabled" : ""}>Call this room</button></div></article>`).join("")}</div>${!rooms.length && this.snapshot ? `<p class="empty">${this.snapshot.is_admin ? "No rooms are enrolled. Open Rooms to configure a room, or Settings to manage this integration." : "No rooms are available to this account. Ask an administrator to enroll a room or grant access."}</p>` : ""}<h2>Active calls</h2><div class="grid">${calls.map(call => `<article class="card"><h3>${esc(call.type || "Call")}</h3><p>${esc(call.state || "Unknown")}</p><p>${esc((call.room_ids || []).map(id => rooms.find(room => room.room_id === id)?.name || "Room").join(" · "))}</p></article>`).join("") || '<p class="empty">No active calls visible to this account.</p>'}</div><div class="actions"><button id="overview-refresh">Refresh status</button><button id="overview-call">Open call controls</button></div>`;
+    const active = this.shadowRoot.activeElement, focusId = active?.id;
+    const overview = this.content("Overview");
+    overview.innerHTML = `<h2>Rooms</h2>${!this.snapshot ? unsupported("Room status is unavailable. No live availability can be inferred.") : ""}<div class="grid">${rooms.map(room => {
+      const reconnect = room.can_reconnect && this.roomReconnects.get(room.room_id);
+      return `<article class="card"><h3>${esc(room.name || room.room_name)}</h3><span class="badge">${roomState(room)}</span><dl><dt>Activity</dt><dd>${esc(room.activity || "Unknown")}</dd><dt>Room microphone</dt><dd>${room.muted === true ? "Muted" : room.muted === false ? "On" : "Unknown"}</dd><dt>Last report</dt><dd>${Number.isFinite(room.last_report_age_ms) ? `${Math.round(room.last_report_age_ms / 1000)} seconds ago` : "Unknown"}</dd><dt>Audio modes</dt><dd>${(room.supported_modes || []).map(mode => mode === "speaker_only" ? "Speak only" : "Talk and listen").join(", ") || "Unknown"}</dd></dl>
+        <div class="actions"><button type="button" data-call-room="${esc(room.device_id)}" ${room.available === false || room.busy || room.dnd || reconnect?.pending ? "disabled" : ""}>Call this room</button>
+        ${room.can_reconnect ? `<button type="button" data-reconnect-room="${esc(room.room_id)}" ${room.busy ? "disabled" : ""} ${reconnect?.pending ? 'aria-disabled="true"' : ""}>Reconnect speaker</button>` : ""}</div>
+        ${reconnect ? `<p class="status" role="status">${esc(reconnect.message)}</p>` : ""}</article>`;
+    }).join("")}</div>${!rooms.length && this.snapshot ? `<p class="empty">${this.snapshot.is_admin ? "No rooms are enrolled. Open Rooms to configure a room, or Settings to manage this integration." : "No rooms are available to this account. Ask an administrator to enroll a room or grant access."}</p>` : ""}<h2>Active calls</h2><div class="grid">${calls.map(call => `<article class="card"><h3>${esc(call.type || "Call")}</h3><p>${esc(call.state || "Unknown")}</p><p>${esc((call.room_ids || []).map(id => rooms.find(room => room.room_id === id)?.name || "Room").join(" · "))}</p></article>`).join("") || '<p class="empty">No active calls visible to this account.</p>'}</div><div class="actions"><button id="overview-refresh">Refresh status</button><button id="overview-call">Open call controls</button></div>`;
     this.content("Overview").querySelector("#overview-refresh").onclick = () => this.refresh();
     this.content("Overview").querySelector("#overview-call").onclick = () => this.navigate("Call");
     this.content("Overview").querySelectorAll("[data-call-room]").forEach(button => { button.onclick = () => { this.callPanel.selectedDeviceId = button.dataset.callRoom; this.callPanel.render(); this.navigate("Call"); }; });
-    const restore = focusRoom ? [...this.content("Overview").querySelectorAll("[data-call-room]")].find(button => button.dataset.callRoom === focusRoom) : focusId ? this.content("Overview").querySelector(`#${focusId}`) : null;
+    overview.querySelectorAll("[data-reconnect-room]").forEach(button => { button.onclick = () => this.reconnectSpeaker(button.dataset.reconnectRoom); });
+    const focusAction = active?.dataset?.callRoom ? "callRoom" : active?.dataset?.reconnectRoom ? "reconnectRoom" : null;
+    const restore = focusAction ? [...overview.querySelectorAll("[data-call-room], [data-reconnect-room]")]
+      .find(button => button.dataset[focusAction] === active.dataset[focusAction]) :
+      focusId ? overview.querySelector(`#${focusId}`) : null;
     if (restore && !restore.disabled) restore.focus({ preventScroll: true });
   }
   paintRoomCall() {

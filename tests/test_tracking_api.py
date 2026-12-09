@@ -7,7 +7,7 @@ pkg=types.ModuleType('tracking_api_fixture');pkg.__path__=[str(ROOT)];sys.module
 class Refused(ValueError):pass
 ns={'__name__':'tracking_api_fixture.manager_api','__package__':'tracking_api_fixture','Refused':Refused,
     'admin':lambda user:None if user.is_admin else (_ for _ in ()).throw(Refused('NOT_AUTHORIZED'))}
-source=ast.parse((ROOT/'manager_api.py').read_text());names={'tracking_query','tracking_configure','browser_attempt'}
+source=ast.parse((ROOT/'manager_api.py').read_text());names={'tracking_query','tracking_configure','browser_attempt','reconnect_room'}
 exec(compile(ast.Module(body=[n for n in source.body if isinstance(n,ast.AsyncFunctionDef) and n.name in names],type_ignores=[]),'manager_api.py','exec'),ns)
 ROOM='11111111-1111-4111-8111-111111111111'
 class Tracker:
@@ -38,6 +38,15 @@ async def main():
   try:await ns[name](manager,user,None,None,payload)
   except Refused as e:assert str(e)=='NOT_AUTHORIZED'
   else:raise AssertionError('nonadmin export/configuration')
+ async def reconnect(room_id):
+  assert room_id==ROOM
+  return {'room_id':room_id,'ready':True}
+ manager.reconnect_room=reconnect
+ try:await ns['reconnect_room'](manager,user,None,None,{'room_id':ROOM})
+ except Refused as e:assert str(e)=='NOT_AUTHORIZED'
+ else:raise AssertionError('nonadmin speaker reconnect')
+ user.is_admin=True
+ assert (await ns['reconnect_room'](manager,user,None,None,{'room_id':ROOM}))['ready']
  print('PASS: permission boundary, rate limits, invalid metadata and admin-only export/configuration')
 asyncio.run(main())
 # PCM scalars discriminate silence, live levels and clipping without retaining audio.

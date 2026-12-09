@@ -178,8 +178,10 @@ lock_writer() {
 unlock_writer() { rm -f "$VOLATILE/write.lock/owner"; rmdir "$VOLATILE/write.lock"; }
 current_sequence() {
     maximum=0
-    if regular "$STATE/sequence"; then maximum=$(cat "$STATE/sequence"); fi
-    case "$maximum" in ''|*[!0-9]*) return 1;; esac
+    if regular "$STATE/sequence"; then
+        stored=$(cat "$STATE/sequence")
+        case "$stored" in ''|*[!0-9]*) :;; *) maximum=$stored;; esac
+    fi
     for file in "$STATE/events.jsonl.1" "$STATE/events.jsonl"; do
         if regular "$file"; then
             observed=$(tail -n 4 "$file" | jq -Rr 'fromjson? | .sequence | select(type=="number")' | awk 'BEGIN{n=0}$1>n{n=$1}END{printf "%.0f",n}')
@@ -191,7 +193,7 @@ current_sequence() {
 
 event() {
     kind=$1; detail=$2
-    case "$kind" in boot|heartbeat|transition|collector_started|collector_stopped|software_reboot_requested|native_fault) :;; *) return 1;; esac
+    case "$kind" in boot|heartbeat|transition|collector_started|collector_stopped|software_reboot_requested|native_fault|wifi_disconnected|wifi_reconnected) :;; *) return 1;; esac
     lock_writer || return 1
     seq=$(current_sequence) || { unlock_writer; return 1; }
     case "$seq" in ''|*[!0-9]*) unlock_writer; return 1;; esac
@@ -208,10 +210,13 @@ event() {
     fi
     # Device UTC is evidence only. HA adds a trustworthy receive time and boot/uptime mapping.
     row=$(jq -cn --arg utc "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" --arg boot "$boot" --arg event "$kind" \
-        --argjson seq "$seq" --argjson up "$(uptime_ms)" --argjson data "$detail" \
+        --argjson seq "$seq" --argjson up "${3:-$(uptime_ms)}" --argjson data "$detail" \
         '{schema:1,source:"speaker",device_utc:$utc,device_utc_trusted:false,boot_id:$boot,sequence:$seq,uptime_ms:$up,event:$event,data:$data}') || { unlock_writer; return 1; }
     [ "${#row}" -lt 4096 ] || { unlock_writer; return 1; }
-    printf '%s\n' "$row" >> "$dest" || { record_fault JOURNAL_WRITE_FAILED || true; unlock_writer; return 1; }
+    # A power cut can leave a partial line. Keep the evidence and start the next row on a new line.
+    if { if [ -s "$dest" ] && [ -n "$(tail -c 1 "$dest")" ]; then printf '\n'; fi; } >> "$dest" &&
+       printf '%s\n' "$row" >> "$dest"; then :
+    else record_fault JOURNAL_WRITE_FAILED || true; unlock_writer; return 1; fi
     if [ "$kind" = boot ]; then
         if ! printf '%s\n' "$row" > "$STATE/boot.json.new" || ! mv -f "$STATE/boot.json.new" "$STATE/boot.json"; then
             record_fault BOOT_WRITE_FAILED || true; unlock_writer; return 1
@@ -219,6 +224,26 @@ event() {
     fi
     unlock_writer
 }
+
+wifi_change() {
+    # wpa_cli calls the action serially, with the interface and association event.
+    now=$(uptime_ms)
+    since=$(number "$VOLATILE/wifi_since")
+    case "$1" in
+        DISCONNECTED)
+            [ "$since" = null ] || return 0
+            printf '%s\n' "$now" > "$VOLATILE/wifi_since.new.$$" &&
+                mv -f "$VOLATILE/wifi_since.new.$$" "$VOLATILE/wifi_since" || return 1
+            event wifi_disconnected '{"code":"WPA_DISCONNECTED"}' "$now"
+            ;;
+        CONNECTED)
+            [ "$since" != null ] && [ "$now" -ge "$since" ] || return 0
+            event wifi_reconnected "$(printf '{"code":"WPA_CONNECTED","outage_ms":%s}' "$((now-since))")" "$now" &&
+                rm -f "$VOLATILE/wifi_since"
+            ;;
+    esac
+}
+
 export_records() {
     since_boot=${1:-none}; since_seq=${2:-0}
     case "$since_boot" in none) :;; *[!0-9a-f-]*|'') exit 1;; esac
@@ -260,9 +285,19 @@ run() {
         event boot "$(jq -cn --arg previous "$old" --arg app "$app_sha" --arg init "$init_sha" '{previous_boot_id:$previous,cause:"unknown",application_sha256:$app,init_sha256:$init}')" || exit 1
     fi
     event collector_started '{}' || exit 1
-    trap 'event collector_stopped "{}" || true; exit 0' INT TERM HUP
+    wifi_pid=''
+    trap '
+        if [ -n "$wifi_pid" ]; then kill "$wifi_pid" 2>/dev/null || true; wait "$wifi_pid" 2>/dev/null || true; fi
+        event collector_stopped "{}" || true
+        exit 0
+    ' INT TERM HUP
     previous=''; ticks=0
     while :; do
+        if [ -z "$ROOT" ] && command -v wpa_cli >/dev/null 2>&1 &&
+           { [ -z "$wifi_pid" ] || ! kill -0 "$wifi_pid" 2>/dev/null; }; then
+            wpa_cli -i wlan0 -r -a "$0" </dev/null >/dev/null 2>&1 &
+            wifi_pid=$!
+        fi
         current=$(sample) || { record_fault SAMPLE_FAILED || true; sleep 5; continue; }
         [ ! -L "$VOLATILE/latest.json" ] && [ ! -L "$VOLATILE/latest.json.new" ] || exit 1
         if ! printf '%s\n' "$current" > "$VOLATILE/latest.json.new" || ! mv -f "$VOLATILE/latest.json.new" "$VOLATILE/latest.json"; then
@@ -278,6 +313,7 @@ run() {
 case "${1:-}" in
     sample) sample;;
     run) run;;
+    wlan0) wifi_change "${2:-}";;
     export) export_records "${2:-none}" "${3:-0}";;
     mark-reboot) event software_reboot_requested '{"code":"OWNER_REQUESTED"}' && sync;;
     *) exit 1;;

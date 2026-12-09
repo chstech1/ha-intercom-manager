@@ -14,7 +14,7 @@ p.call=()=>called++;p.cleanup=()=>hung++;p.toggleMute=()=>muted++;
 p.render();
 assert.equal(nodes.get('#call').textContent,'Call');assert.equal(nodes.get('#call').hidden,false);
 assert.equal(nodes.get('#hang').hidden,true);assert.equal(nodes.get('#mute').hidden,true);
-assert.match(nodes.get("#call-view").innerHTML,/#call\{background:#216e39\}/);
+assert.match(nodes.get("#compact-call-style").textContent,/#call\{background:#216e39\}/);
 nodes.get('#call').onclick();assert.equal(called,1);
 p.callId='call';p.inflight=true;p.status='CONNECTED to authenticated room endpoint';p.render();
 assert.equal(nodes.get('#call').hidden,true);assert.equal(nodes.get('#hang').textContent,'Hangup');assert.equal(nodes.get('#hang').hidden,false);

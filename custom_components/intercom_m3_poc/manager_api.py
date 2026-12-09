@@ -58,6 +58,11 @@ async def get_configuration(manager, user, principal, connection, msg):
     return manager.config()
 
 
+async def reconnect_room(manager, user, principal, connection, msg):
+    admin(user)
+    return await manager.reconnect_room(msg["room_id"])
+
+
 async def list_endpoint_profiles(manager, user, principal, connection, msg):
     admin(user)
     return {"endpoint_profiles": [{"endpoint_ref": key,
@@ -347,6 +352,7 @@ DEPLOY_ACTION = probatio.In(("adopt", "install", "rollback_previous", "restore_s
 CALL = {probatio.Required("call_id"): str}
 COMMANDS = (
     command("list_rooms", {}, list_rooms), subscribe_manager,
+    command("reconnect_room", {probatio.Required("room_id"): str}, reconnect_room),
     command("get_configuration", {}, get_configuration),
     command("list_endpoint_profiles", {}, list_endpoint_profiles),
     command("deployment_status", {}, deployment_status),

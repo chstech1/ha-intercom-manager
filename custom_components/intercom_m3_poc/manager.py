@@ -6,6 +6,7 @@ from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import re
 import secrets
+import ssl
 import time
 import uuid
 from zoneinfo import ZoneInfo
@@ -366,17 +367,28 @@ class Manager:
         from . import Runtime
         if self.endpoint_pool is None:
             from .endpoint import EndpointPool
-            def observe(event, room_id, client, error=None):
+            def observe(event, room_id, client, error=None, **fields):
                 tracker = getattr(self, "tracking", None)
                 if tracker:
                     details = {"room_id": room_id, "endpoint_boot_id": client.boot.hex(),
-                               "connection_id": client.connection.hex()}
+                               "connection_id": client.connection.hex(), "layer": "intercom", **fields}
+                    if event in {"clock_recovered", "disconnected", "open_failed"}:
+                        clock = client.clock
+                        now = asyncio.get_running_loop().time()
+                        details.update(
+                            clock_age_ms=round((now - clock.updated) * 1000) if clock.updated else None,
+                            pong_age_ms=round((now - clock.last_pong) * 1000) if clock.last_pong else None,
+                            clock_rejected_samples=clock.rejected_samples,
+                            clock_rejected_since_update=clock.rejected_since_update,
+                            clock_rejected_uncertainty_max_ms=clock.rejected_uncertainty_max_ms,
+                        )
                     if error is None:
                         tracker.emit("endpoint." + event, **details)
                     else:
                         tracker.exception("endpoint." + event, error, **details)
             self.endpoint_pool = EndpointPool(source_handler=self.handle_local_request,
-                                              wake_handler=self.handle_local_wake, observer=observe)
+                                              wake_handler=self.handle_local_wake,
+                                              reconnect_idle=self.reconnect_idle_room, observer=observe)
         ids = {r["room_id"] for r in self.configuration["rooms"]}
         failed = False
         for room_id in list(self.runtimes):
@@ -429,17 +441,63 @@ class Manager:
         if failed:
             raise Refused("RUNTIME_CLEANUP_FAILED")
 
-    async def remove_pool_room(self, room_id):
+    async def remove_pool_room(self, room_id, *, preserve_outage=False):
         task, owner = self.pool_tasks.get(room_id), asyncio.current_task()
         self.pool_tasks[room_id] = owner  # Keep watchdog admission closed through yielding transport cleanup.
         try:
             if task is not None:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
-            await self.endpoint_pool.remove(room_id)
+            await self.endpoint_pool.remove(room_id, preserve_outage=preserve_outage)
         finally:
             if self.pool_tasks.get(room_id) is owner:
                 self.pool_tasks.pop(room_id, None)
+
+    def reconnect_idle_room(self, room_id, config):
+        runtime = self.runtimes.get(room_id)
+        if (runtime and runtime.endpoint_config == config and not runtime.session.owner
+                and not any(room_id in call["room_ids"] for call in self.calls.values())):
+            self.schedule_pool_open(room_id, config)
+
+    async def reconnect_room(self, room_id):
+        """Replace one idle authenticated connection on an administrator's request."""
+        from .endpoint import EndpointEnded
+
+        room_id = identity(room_id)
+        async with self.lock:
+            runtime = self.runtimes.get(room_id)
+            if runtime is None:
+                raise Refused("UNKNOWN_ROOM")
+            config = runtime.endpoint_config
+            pool = self.endpoint_pool
+            if self.closed or not pool or getattr(config, "endpoint_profile", None) != 4:
+                raise Refused("RECONNECT_UNAVAILABLE")
+            if self.deployment_reserved(config.host):
+                raise Refused("DEVICE_UPDATING")
+            if self.deployment_target_busy(config.host):
+                raise Refused("BUSY")
+
+            tracker = getattr(self, "tracking", None)
+            if tracker:
+                tracker.emit("endpoint.manual_reconnect_requested", room_id=room_id)
+            try:
+                await pool.reset_idle_connection(room_id, config)
+            except (EndpointEnded, OSError) as error:
+                if tracker:
+                    tracker.exception("endpoint.manual_reconnect_failed", error, room_id=room_id)
+                if isinstance(error, EndpointEnded) and SAFE_CODE.fullmatch(str(error)):
+                    raise Refused(str(error)) from None
+                if isinstance(error, TimeoutError):
+                    raise Refused("CONNECTION_TIMEOUT") from None
+                if isinstance(error, ssl.SSLError):
+                    raise Refused("TLS_ERROR") from None
+                raise Refused("SPEAKER_UNREACHABLE") from None
+            finally:
+                await runtime.availability()
+                self.notify()
+            if tracker:
+                tracker.emit("endpoint.manual_reconnect_completed", room_id=room_id)
+            return {"room_id": room_id, "ready": runtime.availability_value is True}
 
     def schedule_pool_open(self, room_id, config):
         room = next((r for r in self.configuration["rooms"] if r["room_id"] == room_id), None)
@@ -1392,7 +1450,7 @@ class Manager:
                 or any(self.runtimes[rid].session.owner is not None or self.runtimes[rid]._media_busy()
                        for rid in targets))
 
-    async def deployment_quiesce_target(self, host):
+    async def deployment_quiesce_target(self, host, *, preserve_outage=False):
         if self.deployment_target_busy(host):
             raise Refused("BUSY")
         targets = [(rid, runtime) for rid, runtime in self.runtimes.items()
@@ -1404,7 +1462,7 @@ class Manager:
                     await asyncio.gather(task, return_exceptions=True)
             runtime.availability_value, runtime.availability_checked = False, 0
             if self.endpoint_pool is not None:
-                await self.remove_pool_room(rid)
+                await self.remove_pool_room(rid, preserve_outage=preserve_outage)
                 if rid in self.endpoint_pool.entries or rid in self.endpoint_pool.configurations:
                     raise Refused("RUNTIME_CLEANUP_PENDING")
         self.notify()
@@ -1475,6 +1533,7 @@ class Manager:
             rooms.append({"room_id": rid, "device_id": rid, "name": room["name"],
                 **status, "available": status.get("available"), "dnd": self.dnd(rid),
                 "can_call": self.permitted(user_id, rid), "can_announce": self.permitted(user_id, rid, "announce"),
+                "can_reconnect": admin and getattr(runtime.endpoint_config, "endpoint_profile", None) == 4,
                 "busy": status["busy"] or call is not None,
                 "activity": call["state"] if call else runtime.state if status["busy"] else "IDLE",
                 "last_report_age_ms": max(0, int((asyncio.get_running_loop().time() - call["last_report"]) * 1000)) if call and call.get("last_report") else runtime.report_age_ms(),

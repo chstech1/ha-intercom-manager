@@ -42,6 +42,11 @@ MAX_BODY = 2048
 MAX_CLOCK_UNCERTAINTY_US = 100_000
 CLOCK_MEDIA_EXPIRY_US = 2_000_000
 CLOCK_FRESH_S = 3.0
+IDLE_PING_INTERVAL_S = .5
+IDLE_CALL_CLOCK_WAIT_S = 1.5
+IDLE_LIVENESS_S = 2.0
+IDLE_RECONNECT_GRACE_S = 2.0
+PING_HISTORY_US = int((CLOCK_FRESH_S + IDLE_LIVENESS_S) * 1_000_000)
 UNKNOWN_PROGRESS_MS = 2**32 - 1
 
 
@@ -139,10 +144,12 @@ class ClockRelation:
         self.updated = 0.0
         self.pending: dict[int, int] = {}
         self.last_peer_us = -1
+        self.last_pong = 0.0
         self.rejected_samples = 0
+        self.rejected_since_update = 0
         self.rejected_uncertainty_max_ms = 0
 
-    def pong(self, nonce: int, t1: int, t2: int, t3: int, now_us: int, now: float) -> None:
+    def pong(self, nonce: int, t1: int, t2: int, t3: int, now_us: int, now: float, *, retry=False) -> None:
         if self.pending.pop(nonce, None) != t1:
             raise EndpointClockInvalid("endpoint_pong_match")
         if t3 < t2 or now_us < t1 or t2 < self.last_peer_us:
@@ -150,19 +157,22 @@ class ClockRelation:
         rtt = (now_us - t1) - (t3 - t2)
         if rtt < 0:
             raise EndpointClockInvalid("endpoint_pong_rtt")
+        self.last_pong = now
         resolution = max(1, int(time.get_clock_info("monotonic").resolution * 1_000_000))
         offset = ((t2 - t1) + (t3 - now_us)) / 2
         uncertainty = max(rtt / 2, resolution) + int((rtt + 3_000_000) * .0002) + resolution
         if uncertainty > MAX_CLOCK_UNCERTAINTY_US:
             self.rejected_samples += 1
+            self.rejected_since_update += 1
             self.rejected_uncertainty_max_ms = max(
                 self.rejected_uncertainty_max_ms, int(uncertainty) // 1_000)
-            if self.fresh(now):
+            if retry or self.fresh(now):
                 return
             raise EndpointEnded("CLOCK_UNTRUSTED")
         self.offset_us = offset
         self.uncertainty_us = uncertainty
         self.updated, self.last_peer_us = now, t3
+        self.rejected_since_update = 0
 
     def fresh(self, now: float) -> bool:
         return self.updated > 0 and now - self.updated <= CLOCK_FRESH_S
@@ -214,6 +224,8 @@ class EndpointClient:
         self.connection = self.boot = ZERO16
         self.tx_sequence = self.rx_sequence = self.tx_media_sequence = self.rx_media_sequence = 0
         self.clock = ClockRelation()
+        self.last_idle_status = 0.0
+        self.idle_clock_recovered: Callable[[int, int], None] | None = None
         self.audio_levels = {"to_speaker": AudioLevels(), "from_speaker": AudioLevels()}
         self.control: asyncio.Queue[tuple[int, bytes, bytes, int]] = asyncio.Queue(maxsize=16)
         self.audio: deque[tuple[int, int, bytes]] = deque(maxlen=3)
@@ -482,6 +494,17 @@ class EndpointClient:
                     self.control.task_done()
                     continue
             if from_control:
+                if (kind in (4, 5) and self.config.endpoint_profile == 4
+                        and call == ZERO16 and owner == 0):
+                    # Timestamp idle clock frames after the HA writer queue.
+                    sent_us = int(asyncio.get_running_loop().time() * 1_000_000)
+                    if kind == 4:
+                        nonce, _ = PING.unpack(tail)
+                        self.clock.pending[nonce] = sent_us
+                        tail = PING.pack(nonce, sent_us)
+                    else:
+                        nonce, t1, t2, _ = PONG.unpack(tail)
+                        tail = PONG.pack(nonce, t1, t2, sent_us)
                 body = self._envelope(call, owner) + tail
             await self._write_raw(kind, body)
             if from_control:
@@ -517,13 +540,16 @@ class EndpointClient:
                 if self.answered or self.held or len(tail) != STATUS.size:
                     raise EndpointEnded("STATUS_INVALID")
                 state, mode, health, generation, _, _, _, _, report, _ = STATUS.unpack(tail)
-                if state != 0 or mode != 0 or generation != 0 or report <= self.last_status_report_us:
+                if (state != 0 or mode != 0 or generation != 0
+                        or report <= max(0, self.last_status_report_us)):
                     raise EndpointEnded("STATUS_INVALID")
-                if not self.clock.updated:
-                    continue  # Idle snapshots grant no readiness before clock bootstrap.
-                transit = self.clock.report_transit_us(report, int(loop.time() * 1_000_000), loop.time())
-                self.last_status_report_us, self.status_health = report, health
-                self.last_status_received = loop.time() - transit / 1_000_000
+                now = loop.time()
+                self.last_idle_status, self.last_status_report_us = now, report
+                if not self.clock.updated or (self.is_idle_pool() and not self.clock.fresh(now)):
+                    continue  # Keep the stream, but only synchronized reports update health.
+                transit = self.clock.report_transit_us(report, int(now * 1_000_000), now)
+                self.status_health = health
+                self.last_status_received = now - transit / 1_000_000
                 continue
             if call != self.call or owner != self.owner:
                 raise EndpointEnded("OWNER_MISMATCH")
@@ -928,19 +954,36 @@ class EndpointClient:
         else:
             if len(tail) != PONG.size:
                 raise EndpointClockInvalid("endpoint_pong_size")
-            self.clock.pong(*PONG.unpack(tail), now_us, now)
+            pooled_idle = idle and self.is_idle_pool()
+            previous, rejected = self.clock.updated, self.clock.rejected_since_update
+            self.clock.pong(*PONG.unpack(tail), now_us, now, retry=pooled_idle)
+            if (pooled_idle and self.idle_clock_recovered and previous and self.clock.updated != previous
+                    and now - previous >= 2):
+                self.idle_clock_recovered(round((now - previous) * 1000), rejected)
+
+    def is_idle_pool(self) -> bool:
+        return self.config.endpoint_profile == 4 and self.call == ZERO16 and not self.owner and not self.started
+
+    def idle_clock_recovering(self, now: float) -> bool:
+        last_response = max(self.last_idle_status, self.clock.last_pong)
+        return (self.is_idle_pool() and self.clock.updated > 0 and not self.clock.fresh(now)
+                and last_response > 0 and now - last_response <= IDLE_LIVENESS_S)
 
     async def pinger_loop(self) -> None:
         nonce = 0
         while not self.closed:
-            now_us = int(asyncio.get_running_loop().time() * 1_000_000)
-            if self.clock.updated > 0 and not self.clock.fresh(asyncio.get_running_loop().time()):
+            now = asyncio.get_running_loop().time()
+            now_us = int(now * 1_000_000)
+            if self.clock.updated > 0 and not self.clock.fresh(now) and not self.idle_clock_recovering(now):
                 raise EndpointEnded("CLOCK_STALE")
             if self.held and not self.hold_healthy(asyncio.get_running_loop().time()):
                 raise EndpointEnded("COMMAND_HEALTH_FAILED")
             self.clock.pending[nonce] = now_us
-            while len(self.clock.pending) > 3:
-                self.clock.pending.pop(next(iter(self.clock.pending)))
+            while self.clock.pending:
+                oldest = next(iter(self.clock.pending))
+                if now_us - self.clock.pending[oldest] <= PING_HISTORY_US:
+                    break
+                self.clock.pending.pop(oldest)
             idle = not self.started
             if not idle:
                 if self.renewal_authorize is None:
@@ -953,7 +996,7 @@ class EndpointClient:
                     raise EndpointEnded("AUTH_REVOKED")
             await self.send_control(4, PING.pack(nonce, now_us), idle=idle)
             nonce = (nonce + 1) % 2**64
-            await asyncio.sleep(1)
+            await asyncio.sleep(IDLE_PING_INTERVAL_S if self.is_idle_pool() else 1)
 
     def ready(self, now: float) -> bool:
         return (self.answered and not self.held and self.status in (3, 4, 5) and self.clock.fresh(now)
@@ -1005,10 +1048,15 @@ async def _bootstrap(client: EndpointClient, tasks: list[asyncio.Task]) -> None:
     await client.connect()
     tasks.extend(asyncio.create_task(method()) for method in (
         client.writer_loop, client.reader_loop, client.pinger_loop))
-    deadline = asyncio.get_running_loop().time() + 2
-    while not client.clock.fresh(asyncio.get_running_loop().time()):
-        if asyncio.get_running_loop().time() >= deadline:
-            raise EndpointEnded("CLOCK_BOOTSTRAP_TIMEOUT")
+    await _wait_for_clock(client, tasks, 2, "CLOCK_BOOTSTRAP_TIMEOUT")
+
+
+async def _wait_for_clock(client, tasks, timeout, code) -> None:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while not client.clock.fresh(loop.time()):
+        if loop.time() >= deadline:
+            raise EndpointEnded(code)
         for task in tasks:
             if task.done():
                 if not task.cancelled() and task.exception():
@@ -1043,24 +1091,42 @@ class EndpointPool:
 
     def __init__(self, *, source_handler: Callable[..., Awaitable[None]],
                  wake_handler: Callable[..., Awaitable[None]] | None = None,
+                 reconnect_idle: Callable[[str, EndpointConfig], None] | None = None,
                  observer=None) -> None:
         self.observer = observer
         self.source_handler = source_handler
         self.wake_handler = wake_handler
+        self.reconnect_idle = reconnect_idle
         self.entries: dict[str, tuple[EndpointClient, list[asyncio.Task]]] = {}
         self.locks: dict[str, asyncio.Lock] = {}
         self.closed = False
         self.configurations: dict[str, EndpointConfig] = {}
         self.last_errors: dict[str, str] = {}
+        self.outages: dict[str, tuple[float, str]] = {}
 
-    def observe(self, event, room_id, client, error=None):
+    def observe(self, event, room_id, client, error=None, **details):
         if self.observer is not None:
             try:
-                self.observer(event, room_id, client, error)
+                self.observer(event, room_id, client, error, **details)
             except Exception:
                 pass  # Diagnostics must never alter authenticated transport ownership.
 
-    async def _open(self, room_id: str, config: EndpointConfig) -> EndpointClient:
+    def _disconnect(self, room_id, client, tasks, *, reason="TRANSPORT_CLOSED"):
+        if room_id in self.outages:
+            return
+        errors = [task.exception() for task in tasks if task.done() and not task.cancelled()]
+        errors = [error for error in errors if error is not None]
+        error = next((error for error in errors if not isinstance(error, EndpointPeerEof)),
+                     errors[0] if errors else None)
+        if error is not None:
+            reason = str(error) if isinstance(error, EndpointEnded) else type(error).__name__
+            if not re.fullmatch(r"[A-Z0-9_]{1,64}", reason):
+                reason = type(error).__name__
+            self.last_errors[room_id] = reason
+        self.outages[room_id] = (asyncio.get_running_loop().time(), reason)
+        self.observe("disconnected", room_id, client, error, code=reason)
+
+    async def _open(self, room_id: str, config: EndpointConfig, *, reset_idle=False) -> EndpointClient:
         if (self.closed or config.endpoint_profile != 4 or room_id != str(config.expected_uuid)
                 or self.configurations.get(room_id) != config):
             raise EndpointEnded("POOL_CONFIGURATION_INVALID")
@@ -1068,12 +1134,20 @@ class EndpointPool:
         if entry:
             client, tasks = entry
             if client.config == config and not client.closed and not any(task.done() for task in tasks):
-                return client
+                if not reset_idle:
+                    await _wait_for_clock(client, tasks, IDLE_CALL_CLOCK_WAIT_S, "CLOCK_STALE")
+                    return client
+                if not client.is_idle_pool():
+                    raise EndpointEnded("BUSY")
+            self._disconnect(room_id, client, tasks,
+                             reason="MANUAL_RECONNECT" if reset_idle else "TRANSPORT_CLOSED")
             self.entries.pop(room_id, None)
             await _stop_transport(client, tasks)
         client = EndpointClient(config, ZERO16, 0, "speaker_only")
         client.peer_room_id, client.source_handler = room_id, self.source_handler
         client.wake_handler = self.wake_handler
+        client.idle_clock_recovered = lambda gap, rejected: self.observe(
+            "clock_recovered", room_id, client, gap_ms=gap, rejected_since_sample=rejected)
         tasks: list[asyncio.Task] = []
         try:
             await _bootstrap(client, tasks)
@@ -1086,21 +1160,26 @@ class EndpointPool:
             raise
         self.entries[room_id] = (client, tasks)
         self.last_errors.pop(room_id, None)
-        self.observe("connected", room_id, client)
+        outage = self.outages.pop(room_id, None)
+        if outage is None:
+            self.observe("connected", room_id, client)
+        else:
+            started, reason = outage
+            duration_ms = round((asyncio.get_running_loop().time() - started) * 1000)
+            self.observe("reconnected", room_id, client, code=reason, outage_ms=duration_ms)
         watched = list(tasks)
         async def watch() -> None:
             try:
                 await asyncio.wait(watched, return_when=asyncio.FIRST_COMPLETED)
+                self._disconnect(room_id, client, watched)
                 for task in watched:
-                    if task.done() and not task.cancelled() and task.exception():
-                        error = task.exception()
-                        self.observe("transport_failed", room_id, client, error)
-                        code = str(error) if isinstance(error, EndpointEnded) else type(error).__name__
-                        self.last_errors[room_id] = code if re.fullmatch(r"[A-Z0-9_]{1,64}", code) else type(error).__name__
                     task.cancel()
                 await asyncio.gather(*watched, return_exceptions=True)
                 await client.close()
-                self.observe("disconnected", room_id, client)
+                if (self.reconnect_idle and client.is_idle_pool() and not self.closed
+                        and self.configurations.get(room_id) == config
+                        and self.entries.get(room_id, (None,))[0] is client):
+                    self.reconnect_idle(room_id, config)
             except asyncio.CancelledError:
                 raise
         # The watcher observes only the three transport tasks, never itself.
@@ -1112,6 +1191,14 @@ class EndpointPool:
         self.configurations[room_id] = config
         async with self.locks.setdefault(room_id, asyncio.Lock()):
             return await self._open(room_id, config)
+
+    async def reset_idle_connection(self, room_id: str, config: EndpointConfig) -> EndpointClient:
+        lock = self.locks.setdefault(room_id, asyncio.Lock())
+        if lock.locked():
+            raise EndpointEnded("BUSY")
+        async with lock:
+            self.configurations[room_id] = config
+            return await self._open(room_id, config, reset_idle=True)
 
     def matches(self, room_id: str, connection: bytes, boot: bytes) -> bool:
         entry = self.entries.get(room_id)
@@ -1143,13 +1230,15 @@ class EndpointPool:
             raise EndpointEnded("STALE_CALL")
         await (entry[0].decline() if decline else entry[0].answer())
 
-    async def remove(self, room_id: str) -> None:
+    async def remove(self, room_id: str, *, preserve_outage=False) -> None:
         self.configurations.pop(room_id, None)
         entry = self.entries.get(room_id)
         if entry:
             await _stop_transport(*entry)
             if self.entries.get(room_id) is entry:
                 self.entries.pop(room_id, None)
+        if not preserve_outage:
+            self.outages.pop(room_id, None)
 
     async def close(self) -> None:
         self.closed = True
@@ -1188,6 +1277,7 @@ class EndpointPool:
                 worker.cancel()
                 await asyncio.gather(worker, return_exceptions=True)
                 if self.entries.get(room, (None,))[0] is client:
+                    self._disconnect(room, client, tasks, reason="CALL_ENDED")
                     self.entries.pop(room, None)
                 await _stop_transport(client, tasks)
                 if not (peer_eof and defer_eof_reopen) and not self.closed and self.configurations.get(room) == config:

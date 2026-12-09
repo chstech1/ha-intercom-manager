@@ -11,7 +11,10 @@ from .speaker_deployment import _run_fixed, PreflightError
 from .tracking import clean
 
 # This file is public source, copied unchanged into the separate lab kit.
-COLLECTOR_SHA256 = "c5fa316374f09ebb4c2bd9dff9cdc50dd188b4353a83489fdcfcf4f3378e9d83"
+COLLECTOR_SHA256 = "5bf56718a216ecbd23a64fdcb60a257db7bec1228e35ae486666827d7331b639"
+COLLECTOR_PINS = "|".join((COLLECTOR_SHA256,
+    "c3670c6109ca4c98f4f4a3d4d731542627acc852f06d3011985a99944b724f53",
+    "c5fa316374f09ebb4c2bd9dff9cdc50dd188b4353a83489fdcfcf4f3378e9d83"))
 BOOT = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 
@@ -44,8 +47,17 @@ def parse_observation(data, cursor):
                     or type(event.get("sequence")) is not int or event["sequence"] <= last
                     or type(event.get("uptime_ms")) is not int or event["uptime_ms"] < 0
                     or event.get("event") not in {"boot", "heartbeat", "transition", "collector_started",
-                        "collector_stopped", "software_reboot_requested", "native_fault"}):
+                        "collector_stopped", "software_reboot_requested", "native_fault",
+                        "wifi_disconnected", "wifi_reconnected"}):
                 raise ValueError
+            if event["event"] == "wifi_disconnected" and event.get("data") != {"code": "WPA_DISCONNECTED"}:
+                raise ValueError
+            if event["event"] == "wifi_reconnected":
+                detail = event["data"]
+                if (type(detail) is not dict or set(detail) != {"code", "outage_ms"}
+                        or detail["code"] != "WPA_CONNECTED" or type(detail["outage_ms"]) is not int
+                        or not 0 <= detail["outage_ms"] <= event["uptime_ms"]):
+                    raise ValueError
             last = event["sequence"]
         if (type(value["cursor"]) is not dict or value["cursor"].get("sequence") != last
                 or not BOOT.fullmatch(value["cursor"].get("boot_id", ""))
@@ -68,7 +80,7 @@ boot=$(cat /proc/sys/kernel/random/boot_id)
 if [ -e "$collector" ] || [ -L "$collector" ]; then
  [ -f "$collector" ] && [ ! -L "$collector" ]
  [ "$(ls -ln "$collector" | awk '{print $2 ":" $3 ":" $1}')" = '1:0:-rwx------' ]
- [ "$(sha256sum "$collector" | cut -c1-64)" = 'PIN' ]
+ case "$(sha256sum "$collector" | cut -c1-64)" in PIN) :;; *) exit 1;; esac
  result=$(/bin/sh "$collector" export BOOT SEQ)
  up=$(awk '{printf "%.0f",$1*1000}' /proc/uptime)
  printf '%s\n' "$result" | jq -c --argjson up "$up" '. + {collector:"installed",observed_uptime_ms:$up}'
@@ -77,7 +89,7 @@ else
  jq -cn --arg boot "$boot" --argjson up "$up" --argjson pid "${pid:-0}" \
   '{schema:1,collector:"missing",observed_uptime_ms:$up,sample:{boot_id:$boot,uptime_ms:$up,voice:{pid:$pid}},events:[],more:false,gap:false,cursor:{boot_id:$boot,sequence:SEQ}}'
 fi
-'''.replace("PIN", COLLECTOR_SHA256).replace("BOOT", cursor["boot_id"]).replace("SEQ", str(cursor["sequence"]))
+'''.replace("PIN", COLLECTOR_PINS).replace("BOOT", cursor["boot_id"]).replace("SEQ", str(cursor["sequence"]))
     started = time.monotonic()
     _, output = await _run_fixed(target, credentials, command, duration=12, output_limit=65536)
     result = parse_observation(output, cursor)

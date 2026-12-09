@@ -18,7 +18,8 @@ methods=[n for n in cls.body if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionD
     '_adoption_check','_adoption_authorization','_approval','_reconcile_material',
     '_boot_activation_origin','_reconcile_boot_activation','_boot_reconcile','_boot_bundle_updates','_execution_packet','_watch'}]
 nodes.append(ast.ClassDef(name='Manager',bases=[],keywords=[],body=methods,decorator_list=[]))
-ns=dict(hashlib=hashlib,json=json,re=re,time=time,asdict=asdict)
+ns=dict(hashlib=hashlib,json=json,re=re,time=time,asdict=asdict,
+        stock_lab=NS(MARKER='stock-lab-runtime.json'))
 exec(compile(ast.fix_missing_locations(ast.Module(body=nodes,type_ignores=[])),'admission','exec'),ns)
 pins={};exec((ROOT/'deployment_release.py').read_text(),pins)
 m=ns['Manager']();m.bundle_root=ROOT/'firmware';m.compatibility_pin=pins['COMPATIBILITY_SHA256'];m.manifest_pin=pins['BUNDLE_MANIFEST_SHA256'];m._active=lambda _:None
@@ -228,13 +229,13 @@ with tempfile.TemporaryDirectory() as tmp:
     check_boot_packet(tmp)
 print('PASS: existing installations stage a verified boot package and preserve the retained archive and clock binding')
 
-async def retry_network():
+async def retry_network(lab=False):
     calls, delays = [], []
     async def executor(fn, *args): return fn(*args)
     obj = NS(closed=False, blocked_devices={}, state={'devices': {'device': {}}},
              root=Path(tmp), hass=NS(async_add_executor_job=executor))
     (obj.root / 'device').mkdir()
-    (obj.root / 'device' / 'active-install.json').write_text('{}')
+    (obj.root / 'device' / ('stock-lab-runtime.json' if lab else 'active-install.json')).write_text('{}')
     async def reconcile(device, initial):
         calls.append((device, initial))
         if len(calls) < 3: raise OSError('temporary network outage')
@@ -242,12 +243,19 @@ async def retry_network():
         delays.append(delay)
         if len(calls) == 3: obj.closed = True
     clock = NS(CancelledError=asyncio.CancelledError, sleep=sleep)
-    obj._boot_reconcile = reconcile
+    async def maintain(device, marker):
+        assert marker == obj.root / device / 'stock-lab-runtime.json'
+        await reconcile(device, False)
+    obj._boot_reconcile = reconcile if not lab else None
+    obj._maintain_stock_lab = maintain if lab else None
     old = ns['asyncio']; ns['asyncio'] = clock
     try: await ns['Manager']._watch(obj)
     finally: ns['asyncio'] = old
-    assert calls == [('device', True), ('device', False), ('device', False)]
+    assert calls == [('device', not lab), ('device', False), ('device', False)]
     assert delays == [30, 30, 30]
 with tempfile.TemporaryDirectory() as tmp:
     asyncio.run(retry_network())
 print('PASS: retained installations keep retrying after delayed Wi-Fi or HA startup without manual reload')
+with tempfile.TemporaryDirectory() as tmp:
+    asyncio.run(retry_network(lab=True))
+print('PASS: a commissioned lab sidecar retries through its own path')

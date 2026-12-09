@@ -40,7 +40,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.loader import async_get_integration
 
 from .session import Principal, Refused, Session, admit_request, encode_frame, decode_frame, ATTACH
-from .endpoint import EndpointClient, EndpointConfig, EndpointEnded
+from .endpoint import IDLE_RECONNECT_GRACE_S, EndpointClient, EndpointConfig, EndpointEnded
 
 
 DOMAIN = "intercom_m3_poc"
@@ -262,9 +262,14 @@ class Runtime:
                 and getattr(self.endpoint_config, "endpoint_profile", 3) == 4):
             pool = self.manager.endpoint_pool
             entry = pool.entries.get(self.device_id) if pool else None
-            value = bool(entry and not entry[0].closed and not any(task.done() for task in entry[1])
-                         and entry[0].clock.fresh(self.session.clock()))
-            self.availability_value, self.availability_checked = value, self.session.clock()
+            now = self.session.clock()
+            outage = pool.outages.get(self.device_id) if pool else None
+            value = None if outage and now - outage[0] < IDLE_RECONNECT_GRACE_S else False
+            if entry and not entry[0].closed and not any(task.done() for task in entry[1]):
+                endpoint = entry[0]
+                value = True if endpoint.clock.fresh(now) else (
+                    None if endpoint.idle_clock_recovering(now) else False)
+            self.availability_value, self.availability_checked = value, now
             return value
         if (self.session.owner is not None or self._media_busy()
                 or self.endpoint_config is None):
@@ -1383,7 +1388,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             webcomponent_name="intercom-manager-panel",
             sidebar_title="Intercom Manager",
             sidebar_icon="mdi:phone-in-talk",
-            module_url=f"{STATIC_PATH}/manager.js?v={(await async_get_integration(hass, DOMAIN)).version}",
+            module_url=f"{STATIC_PATH}/manager.js?v={(await async_get_integration(hass, DOMAIN)).version}-room-reconnect",
             require_admin=False,
             config={"device_id": DEVICE_ID,
                     "room_name": runtime.room_name,

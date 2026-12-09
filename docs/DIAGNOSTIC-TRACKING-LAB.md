@@ -1,6 +1,6 @@
 # Intercom diagnostic tracking — spare-speaker lab candidate
 
-**Status: local Intercom Manager home-lab candidate 0.5.0b8 with Marlin’s R2 diagnostics and the local phone-audio controls. Not deployed, published, or physically accepted.**
+**Intercom Manager home-lab candidate 0.5.0b8 with Marlin’s R2 diagnostics and the local phone-audio controls.**
 
 Use a separate Home Assistant test instance and the owner's spare speaker. Do not install these artifacts on the client's production Home Assistant or Living Room speaker. These logs start when this candidate is installed; they cannot reconstruct the missing historical 8:15 a.m. record.
 
@@ -17,6 +17,8 @@ Use a separate Home Assistant test instance and the owner's spare speaker. Do no
 | Calls | Existing permission-filtered History plus journal `call.started` / `call.ended` rows, UTC start/end, call ID, room, type, session length, outcome and end/failure reason. Completed session length uses monotonic time when this process observed the start, so a clock correction does not corrupt duration. Length includes connection setup; it is not measured speech time. Interrupted calls retain an unknown end/duration rather than inventing a hangup time. |
 | Logger health | HA queue/write/drop/rejection counters, retention/reset gaps, speaker sample age/staleness, missing snapshots and fixed speaker collection/write-failure codes. Speaker failure counters are RAM-backed so a full persistent disk can still be reported while RAM and SSH remain usable. |
 | Deployment/recovery | Operation ID, action, stage, fixed reason and mutation state; polling failures and reserved-device skips. Existing enrollment, clock/identity checks and firmware admission remain enforced. |
+
+`endpoint.disconnected` and `endpoint.reconnected` mark the authenticated intercom transport edges as Home Assistant sees them. Recovery includes the disconnect code and elapsed monotonic milliseconds. The speaker records `speaker.wifi_disconnected` and `speaker.wifi_reconnected` from WPA supplicant association events, with duration measured on the speaker. Wi-Fi events reach Home Assistant on the next successful collector poll and include the estimated source time.
 
 Browser telemetry is best-effort. A closed/unauthenticated frontend, disconnected network or stalled control channel may prevent reporting. Missing events mean **unverified**, never “available.” Native fatal counters are not a C++ backtrace or core dump. Software-triggered reboots not using the explicit marker, abrupt power removal, hardware reset and kernel crash can still have an unknown cause. Independent UPS/power evidence is needed to positively identify power loss.
 
@@ -49,13 +51,13 @@ Browser telemetry is best-effort. A closed/unauthenticated frontend, disconnecte
    Device UUID is the deployment/room UUID, not the printed serial. The configuration is persisted. Every collection uses the saved host-key pin and enrollment; the collector must match the reviewed SHA-256. A missing collector is reported as `collector: missing`; an altered collector is refused. An update reservation pauses polling without changing installation state. Setting the list to `[]` disables SSH collection while retaining HA room/call evidence.
 5. Open **Intercom Manager → Diagnostics** on the test HA to inspect `tracking`, recent events, configuration, health and persistence counters. The existing **History** page shows call start time and length. New real-room sensors appear in HA History. No frontend needs to remain open for background HA/speaker tracking.
 
-No installation/deployment command has been run as part of preparing this candidate.
-
 ## Stock 1.02.06 lab endpoint
 
-The exact ThirdReality 1.02.06 application and startup checksums are recognized for inspection and a temporary lab endpoint. A room for that endpoint uses separate pairing files and the existing HA boot-clock authorization. The temporary application runs from RAM and takes over the stock voice service while it runs. The lab launcher restores the stock service on exit, and a speaker reboot starts the original vendor software. The room stays saved in Home Assistant and becomes unavailable when the lab endpoint stops.
+An explicitly commissioned spare on the exact reviewed ThirdReality 1.02.06 application and startup checksums can run the Intercom lab endpoint from `/data/intercom-lab-runtime/`. The speaker boots its stock voice service first. When Home Assistant can reach the speaker, it verifies the enrollment and launcher over pinned SSH, issues a fresh boot-clock ticket, and starts the lab endpoint using the room's dedicated pairing. The launcher restores the stock service on exit. Home Assistant checks the device periodically and restarts the endpoint when the device is reachable and idle.
 
-The permanent installer reports `STOCK_FIRMWARE_LAB_ONLY` for this stock build. Persistent support requires a startup and rollback package qualified against 1.02.06.
+The private opt-in file is `/config/intercom_m3_poc_deployment/<entry_id>/<device_id>/stock-lab-runtime.json`. Schema 1 records `configuration_sha256`, `clock_floor_utc_us`, and `clock_generation` for the commissioned speaker. Enable it only after preparing the pinned launcher, application, private endpoint configuration and pairing for that speaker. Roll back by removing the opt-in first and then stopping the lab launcher through the verified management connection. The launcher returns control to the original stock voice service, and a reboot also starts stock voice.
+
+The standard firmware replacement workflow continues to report `STOCK_FIRMWARE_LAB_ONLY` for this build. The persistent sidecar requires its separately commissioned files and a reachable Home Assistant instance. An available stock speaker can show offline in Intercom Manager while Home Assistant waits for its lab endpoint.
 
 ## Query a time window / export evidence
 

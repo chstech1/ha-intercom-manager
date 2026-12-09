@@ -27,7 +27,7 @@ with tempfile.TemporaryDirectory(prefix='intercom-tracking-fixture.',dir='/tmp')
  for key,value in {'carrier':1,'statistics/rx_bytes':100,'statistics/tx_bytes':200,'statistics/rx_errors':0,'statistics/tx_errors':1,'statistics/rx_dropped':2,'statistics/tx_dropped':3}.items():write('sys/class/net/wlan0/'+key,str(value))
  write('pids/linux-voice-assistant-cpp','42');write('proc/42/stat',' '.join(['42','(voice)','S']+['0']*18+['777'])+'\n')
  env=os.environ|{'INTERCOM_DIAGNOSTICS_ROOT':folder}
- def run(*args):return subprocess.run(['/bin/sh',str(collector),*args],env=env,capture_output=True,text=True,timeout=12)
+ def run(*args, timeout=12):return subprocess.run(['/bin/sh',str(collector),*args],env=env,capture_output=True,text=True,timeout=timeout)
  sampled=run('sample')
  if sampled.returncode:
   debug=subprocess.run(['/bin/sh','-x',str(collector),'sample'],env=env,capture_output=True,text=True)
@@ -48,10 +48,14 @@ with tempfile.TemporaryDirectory(prefix='intercom-tracking-fixture.',dir='/tmp')
 
  def start():
   latest=root/'tmp/intercom-diagnostics/latest.json'
+  journal=root/'data/intercom-diagnostics/events.jsonl'
+  prior_size=journal.stat().st_size if journal.exists() else 0
   previous_stamp=latest.stat().st_mtime_ns if latest.exists() else None
   p=subprocess.Popen(['/bin/sh',str(collector),'run'],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
   deadline=time.monotonic()+5
-  while not latest.exists() or latest.stat().st_mtime_ns==previous_stamp or (root/'tmp/intercom-diagnostics/write.lock').exists():
+  while (not latest.exists() or latest.stat().st_mtime_ns==previous_stamp
+         or b'"event":"transition"' not in journal.read_bytes()[prior_size:]
+         or (root/'tmp/intercom-diagnostics/write.lock').exists()):
    if p.poll() is not None:raise AssertionError(p.stderr.read().decode())
    assert time.monotonic()<deadline
    time.sleep(.02)
@@ -71,12 +75,29 @@ with tempfile.TemporaryDirectory(prefix='intercom-tracking-fixture.',dir='/tmp')
  again=json.loads(run('export',cursor['boot_id'],str(cursor['sequence'])).stdout)
  assert all(e['event']!='boot' for e in again['events'])
  # A real changed boot id creates durable evidence; never labels it power loss.
+ # An interrupted sequence write must not prevent the collector from starting.
+ write('data/intercom-diagnostics/sequence','')
  write('proc/sys/kernel/random/boot_id',other)
  p=start();time.sleep(.1);p.terminate();p.communicate(timeout=8)
  after=json.loads(run('export',cursor['boot_id'],str(cursor['sequence'])).stdout)
  assert after['boot']['boot_id']==other and after['boot']['data']['previous_boot_id']==boot
+ assert after['boot']['sequence'] > cursor['sequence']
  assert after['boot']['data']['cause']=='unknown'
  sequences=[e['sequence'] for e in after['events']];assert sequences==sorted(set(sequences))
+ # WPA association edges use device uptime, independent of the snapshot cadence.
+ before_wifi = int((root/'data/intercom-diagnostics/sequence').read_text())
+ assert run('wlan0', 'DISCONNECTED').returncode == 0
+ assert run('wlan0', 'DISCONNECTED').returncode == 0
+ write('proc/uptime', '127.95 2\n')
+ assert run('wlan0', 'CONNECTED').returncode == 0
+ wifi = json.loads(run('export', other, str(before_wifi)).stdout)
+ wifi.update(collector='installed', observed_uptime_ms=127950)
+ edges = subject.parse_observation(json.dumps(wifi).encode(), {'sequence': before_wifi})['events']
+ assert [(edge['event'], edge['uptime_ms'], edge['data']) for edge in edges] == [
+  ('wifi_disconnected', 123450, {'code': 'WPA_DISCONNECTED'}),
+  ('wifi_reconnected', 127950, {'code': 'WPA_CONNECTED', 'outage_ms': 4500}),
+ ]
+ write('proc/uptime', '123.45 2\n')
  # More than one page replays in sequence without re-reading earlier boots forever.
  journal=root/'data/intercom-diagnostics/events.jsonl'
  rows=[json.loads(l) for l in journal.read_text().splitlines()]
@@ -91,6 +112,10 @@ with tempfile.TemporaryDirectory(prefix='intercom-tracking-fixture.',dir='/tmp')
  with journal.open('a') as stream:stream.write('{truncated')
  recovered=run('export','none','0');assert recovered.returncode==0,recovered.stderr
  assert json.loads(recovered.stdout)['events']
+ # The next event is readable even when the partial line omitted its newline.
+ assert run('wlan0', 'DISCONNECTED').returncode == 0
+ tail=json.loads(run('export',other,str(rows[-1]['sequence'])).stdout)
+ assert tail['events'][-1]['event']=='wifi_disconnected'
  # A cursor beyond the retained sequence is an explicit reset, not an empty healthy history.
  reset=json.loads(run('export',other,'99999999').stdout)
  assert reset['reset'] and reset['gap'] and reset['events']
@@ -106,7 +131,7 @@ with tempfile.TemporaryDirectory(prefix='intercom-tracking-fixture.',dir='/tmp')
  # Oversized collector journal rolls, preserving the old file.
  journal.write_text((json.dumps(rows[-1])+'\n') * (2097152//(len(json.dumps(rows[-1]))+1)+2))
  assert journal.stat().st_size>2097152
- marked=run('mark-reboot');assert marked.returncode==0,marked.stderr
+ marked=run('mark-reboot', timeout=45);assert marked.returncode==0,marked.stderr
  assert (root/'data/intercom-diagnostics/events.jsonl.1').exists()
  assert json.loads(journal.read_text())['event']=='software_reboot_requested'
  # Failed journal sequencing is reported from RAM, even without a health snapshot.
